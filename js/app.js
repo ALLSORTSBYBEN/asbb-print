@@ -5,9 +5,9 @@ import {
   thumbFromMono, makeCanvas, packBits,
 } from './image.js';
 import { Printer, buildTspl, buildFeed, support, btLog } from './printer.js';
-import { Editor, renderDesign, newElement, packingSlipDesign, parseCsv, FONTS, elId } from './designer.js';
+import { Editor, renderDesign, newElement, packingSlipDesign, googleReviewDesign, parseCsv, FONTS, elId } from './designer.js';
 
-const VERSION = '1.2.7';
+const VERSION = '1.2.8';
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -939,6 +939,17 @@ async function ensureSlipProject() {
   return p;
 }
 
+// The Google review card, made once and pinned so it prints in one tap. If it's deleted it stays deleted.
+async function ensureReviewProject() {
+  if (settings.reviewCardMade) return;
+  const size = sizeById('4x6');
+  const design = googleReviewDesign(labelDots(size), size.id);
+  const p = { id: uid(), type: 'design', name: 'Google review card', pinned: true, design, sizeId: size.id, copies: 1, created: Date.now() };
+  p.thumb = await thumbFromMono((await designPages(design, 1, 0, 1))[0].mono);
+  await projects.put(p);
+  settings.reviewCardMade = true; settings.reviewProjectId = p.id; persist();
+}
+
 // drag & drop on desktop
 window.addEventListener('dragover', (e) => e.preventDefault());
 window.addEventListener('drop', (e) => {
@@ -980,6 +991,7 @@ async function start() {
   }
   if (settings.savesSinceBackup >= 5) $('#backupBanner').hidden = false;
   try { await ensureSlipProject(); } catch (e) { console.warn(e); }
+  try { await ensureReviewProject(); } catch (e) { console.warn(e); }
   renderProjects();
   updatePrinterUi();
   printer.restore(settings.transport).catch(() => {});
@@ -1008,6 +1020,7 @@ async function start() {
   const act = new URLSearchParams(location.search).get('action');
   if (act === 'slip') $('#actSlip').click();
   if (act === 'design') openDesigner(null);
+  if (act === 'review') { const p = settings.reviewProjectId && await projects.get(settings.reviewProjectId); if (p) openJobFromDesign(structuredClone(p.design), p.name, p); }
   if (act === 'label') setTimeout(() => toast('Tap “Shipping label” to pick your file'), 300);
 
   if ('serviceWorker' in navigator) {

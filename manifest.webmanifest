@@ -27,6 +27,7 @@
   },
   "shortcuts": [
     { "name": "Packing slip", "url": "./?action=slip", "icons": [{ "src": "img/icon-192.png", "sizes": "192x192" }] },
-    { "name": "Design a label", "short_name": "Design", "url": "./?action=design", "icons": [{ "src": "img/icon-192.png", "sizes": "192x192" }] }
+    { "name": "Design a label", "short_name": "Design", "url": "./?action=design", "icons": [{ "src": "img/icon-192.png", "sizes": "192x192" }] },
+    { "name": "Google review card", "short_name": "Review card", "url": "./?action=review", "icons": [{ "src": "img/icon-192.png", "sizes": "192x192" }] }
   ]
 }

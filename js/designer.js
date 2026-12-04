@@ -334,6 +334,28 @@ export function parseCsv(text) {
 }
 
 // The built-in packing slip, made to match the shop's order insert.
+// The "Review us on Google" card for parcels (the owner's ask of 4 Dec 2026): it opens the shop's Google review page.
+// Worded for any buyer, good or bad: asking only happy ones is against Google's rules.
+export const GOOGLE_REVIEW_URL = 'https://g.page/r/CZkALcPuaU5FEAE/review';
+export function googleReviewDesign(dots, sizeId) {
+  const W = dots.w, H = dots.h;
+  const u = (f) => Math.round(f * H);
+  const q = Math.min(u(0.4), Math.round(W * 0.8));
+  const text = (y, h, t, size, bold) => ({ id: elId(), type: 'text', rot: 0, x: Math.round(W * 0.06), y: u(y), w: Math.round(W * 0.88), h: u(h), text: t, size: u(size), bold, italic: false, font: 'Poppins', align: 'center', valign: 'middle', fit: true, invert: false });
+  return {
+    sizeId, w: W, h: H,
+    elements: [
+      { id: elId(), type: 'image', rot: 0, x: Math.round(W * 0.24), y: u(0.04), w: Math.round(W * 0.52), h: u(0.13), src: 'img/asbb-logo-mono.png', dither: false },
+      text(0.185, 0.075, 'How did we do?', 0.055, true),
+      text(0.26, 0.05, 'Scan to leave us a Google review', 0.03, false),
+      { id: elId(), type: 'qr', rot: 0, x: Math.round((W - q) / 2), y: u(0.32), w: q, h: q, value: GOOGLE_REVIEW_URL },
+      text(0.74, 0.1, 'It only takes a minute and really\nhelps a small shop. Thank you!', 0.03, false),
+      text(0.86, 0.07, 'allsortsbyben.co.uk', 0.038, true),
+    ],
+    data: null,
+  };
+}
+
 export function packingSlipDesign(dots, sizeId) {
   const W = dots.w, H = dots.h;
   const u = (f) => Math.round(f * H);

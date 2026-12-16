@@ -1,5 +1,5 @@
 // ASBB Print service worker: offline use and receiving files from the Android share menu.
-const VERSION = 'asbb-print-v1.3.0';
+const VERSION = 'asbb-print-v1.3.1';
 const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/store.js', 'js/image.js', 'js/printer.js', 'js/designer.js', 'js/lzo.js', 'js/queue.js',

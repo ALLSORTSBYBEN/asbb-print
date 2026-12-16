@@ -379,6 +379,10 @@ export function setSlipCode(design, code, offer = '10% off your next order') {
   else d.elements = d.elements.filter((el) => !isCode(el));
   return d;
 }
+// The shop counts scans of these two (once per person a day), then sends people on to the review page or the home page.
+// Swapped in as a label is printed, so designs saved with the plain links are counted too.
+const COUNTED = { 'https://g.page/r/CZkALcPuaU5FEAE/review': 'https://allsortsbyben.co.uk/g/print', 'https://allsortsbyben.co.uk': 'https://allsortsbyben.co.uk/g/slip' };
+export const countedQrs = (design) => ({ ...design, elements: design.elements.map((el) => (el.type === 'qr' && Object.hasOwn(COUNTED, el.value) ? { ...el, value: COUNTED[el.value] } : el)) });
 // Last line of defence: a placeholder is never printed, whatever the design.
 export const withoutPlaceholder = (design) => (design.elements.some(isPlaceholder) ? { ...design, elements: design.elements.filter((el) => !isPlaceholder(el)) } : design);
 

@@ -5,10 +5,10 @@ import {
   thumbFromMono, makeCanvas, packBits,
 } from './image.js';
 import { Printer, buildTspl, buildFeed, support, btLog } from './printer.js';
-import { Editor, renderDesign, newElement, packingSlipDesign, googleReviewDesign, parseCsv, FONTS, elId, resizeDesign, fitDesign, needsCode, setSlipCode, withoutPlaceholder } from './designer.js';
+import { Editor, renderDesign, newElement, packingSlipDesign, googleReviewDesign, parseCsv, FONTS, elId, resizeDesign, fitDesign, needsCode, setSlipCode, withoutPlaceholder, countedQrs } from './designer.js';
 import { planChunks, totalLabels, staleRecent, backupClash } from './queue.js';
 
-const VERSION = '1.3.0';
+const VERSION = '1.3.1';
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1007,7 +1007,7 @@ function designRowCount(design, copies) {
 // Returns pages for a design. With data rows: one page per row (each printed `copies` times).
 // With a {{n}} serial and no rows: `copies` pages numbered from serialStart.
 async function designPages(design, copies = 1, from = 0, count = Infinity) {
-  design = withoutPlaceholder(design);
+  design = countedQrs(withoutPlaceholder(design));
   const rows = design.data?.rows || [];
   const start = Number(design.data?.serialStart) || 1;
   const out = [];

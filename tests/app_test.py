@@ -9,6 +9,7 @@ from reportlab.pdfgen import canvas
 ROOT = Path(__file__).resolve().parent.parent
 SHOTS = Path(sys.argv[1]) if len(sys.argv) > 1 else None
 TMP = Path(tempfile.mkdtemp())
+VERSION = re.search(r"const VERSION = '([^']+)'", (ROOT / 'js/app.js').read_text(encoding='utf8'))[1]
 passed, failed = 0, []
 
 
@@ -266,6 +267,14 @@ def main():
         check('grey writing still prints', res['grey'])
         ctx.close()
 
+        print('Counted QR codes')
+        c = context(); p = opened(c)
+        got = p.evaluate("""async () => { const { countedQrs, googleReviewDesign } = await import('./js/designer.js');
+          const qr = (d) => countedQrs(d).elements.filter((e) => e.type === 'qr').map((e) => e.value);
+          return [qr(googleReviewDesign({ w: 102, h: 152 })), qr({ elements: [{ type: 'qr', value: 'https://allsortsbyben.co.uk' }, { type: 'qr', value: 'https://example.com' }, { type: 'text', value: 'https://allsortsbyben.co.uk' }] })]; }""")
+        check('the review and website codes are the counted ones, others are left alone', got == [['https://allsortsbyben.co.uk/g/print'], ['https://allsortsbyben.co.uk/g/slip', 'https://example.com']], got)
+        c.close()
+
         print('Fits every screen')
         for w, h in ((320, 568), (360, 740), (390, 844), (768, 1024), (1366, 768)):
             c = context(w, h); p = opened(c); E = p.evaluate
@@ -286,7 +295,7 @@ def main():
         E("""async () => { const f = new FormData(); for (const n of ['one','two']) { const c = document.createElement('canvas'); c.width = 400; c.height = 600; const x = c.getContext('2d'); x.fillStyle='#fff'; x.fillRect(0,0,400,600); x.fillStyle='#000'; x.fillRect(50,50,300,500);
           f.append('file', new File([await new Promise(r => c.toBlob(r))], n + '.png', { type: 'image/png' })); } await fetch('share', { method: 'POST', body: f, redirect: 'manual' }); }""")
         p.goto(url + '?share=1'); p.wait_for_selector('#filesList span'); check('two shared pictures both open', p.locator('#filesList span').count() == 2)
-        c.set_offline(True); p.goto(url); p.wait_for_selector('.tile'); check('opens with no internet', E("document.querySelector('#appVersion').textContent") == '1.3.0'); c.close()
+        c.set_offline(True); p.goto(url); p.wait_for_selector('.tile'); check('opens with no internet', E("document.querySelector('#appVersion').textContent") == VERSION); c.close()
 
         check('no page errors', not errors, errors[:5])
         br.close()

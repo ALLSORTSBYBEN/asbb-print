@@ -289,6 +289,7 @@ export class Editor {
   }
   async draw() {
     if (!this.design) return;
+    this.onChange('draw');
     if (this.pending) { this.again = true; return; }
     this.pending = true;
     const c = await renderDesign(this.design, { selected: this.selected, guides: true, row: this.design.data?.rows?.[0] || null, n: this.design.data?.serialStart || 1 });
@@ -333,6 +334,54 @@ export function parseCsv(text) {
   return { columns, rows: rows.slice(1).map((r) => Object.fromEntries(columns.map((c, i) => [c, (r[i] ?? '').trim()]))) };
 }
 
+// The same design laid out for another label size.
+export function resizeDesign(design, dots, sizeId) {
+  const d = structuredClone(design);
+  const kx = dots.w / d.w, ky = dots.h / d.h, k = Math.min(kx, ky);
+  for (const el of d.elements) {
+    el.x = Math.round(el.x * kx); el.y = Math.round(el.y * ky);
+    el.w = Math.round(el.w * k); el.h = Math.round(el.h * k);
+    if (el.size) el.size = Math.round(el.size * k);
+  }
+  d.w = dots.w; d.h = dots.h; d.sizeId = sizeId;
+  return d;
+}
+// Shrink (never stretch) a design to sit in the middle of another size, keeping its layout. Used for a slip that has to
+// come out on whatever labels are loaded.
+export function fitDesign(design, dots, sizeId) {
+  const d = structuredClone(design);
+  const k = Math.min(dots.w / d.w, dots.h / d.h);
+  const ox = (dots.w - d.w * k) / 2, oy = (dots.h - d.h * k) / 2;
+  for (const el of d.elements) {
+    for (const p of ['w', 'h', 'size', 'thick']) if (el[p]) el[p] = Math.max(1, Math.round(el[p] * k));
+    el.x = Math.round(ox + el.x * k); el.y = Math.round(oy + el.y * k);
+  }
+  d.w = dots.w; d.h = dots.h; d.sizeId = sizeId;
+  return d;
+}
+
+// ---------- the slip's discount code ----------
+const isPlaceholder = (el) => el.type === 'text' && /edit me/i.test(el.text || '');
+const isCode = (el) => el.role === 'code' || isPlaceholder(el);
+const isOffer = (el) => el.role === 'offer' || (el.type === 'text' && /^scan for .* off/i.test(el.text || ''));
+export const needsCode = (design) => !!design && (!!design.askCode || design.elements.some(isPlaceholder));
+// Put the code on the slip, or with no code take the code and its "Scan for…" line off.
+export function setSlipCode(design, code, offer = '10% off your next order') {
+  const d = structuredClone(design);
+  delete d.askCode;
+  const fresh = packingSlipDesign({ w: d.w, h: d.h }, d.sizeId, code, offer).elements;
+  const put = (is, role) => {
+    const now = d.elements.find(is), want = fresh.find((e) => e.role === role);
+    if (now) { now.text = want.text; now.role = role; } else if (code) d.elements.push(want);
+  };
+  put(isOffer, 'offer');
+  if (code) put(isCode, 'code');
+  else d.elements = d.elements.filter((el) => !isCode(el));
+  return d;
+}
+// Last line of defence: a placeholder is never printed, whatever the design.
+export const withoutPlaceholder = (design) => (design.elements.some(isPlaceholder) ? { ...design, elements: design.elements.filter((el) => !isPlaceholder(el)) } : design);
+
 // The built-in packing slip, made to match the shop's order insert.
 // The "Review us on Google" card for parcels (the owner's ask of 4 Dec 2026): it opens the shop's Google review page.
 // Worded for any buyer, good or bad: asking only happy ones is against Google's rules.
@@ -356,7 +405,7 @@ export function googleReviewDesign(dots, sizeId) {
   };
 }
 
-export function packingSlipDesign(dots, sizeId) {
+export function packingSlipDesign(dots, sizeId, code = '', offer = '') {
   const W = dots.w, H = dots.h;
   const u = (f) => Math.round(f * H);
   return {
@@ -366,8 +415,8 @@ export function packingSlipDesign(dots, sizeId) {
       { id: elId(), type: 'text', rot: 0, x: Math.round(W * 0.06), y: u(0.27), w: Math.round(W * 0.88), h: u(0.09), text: 'Thank you for your order!', size: u(0.05), bold: true, italic: false, font: 'Poppins', align: 'center', valign: 'middle', fit: true, invert: false },
       { id: elId(), type: 'text', rot: 0, x: Math.round(W * 0.08), y: u(0.37), w: Math.round(W * 0.84), h: u(0.11), text: 'We hope you love it. If anything isn’t right, message us and we’ll sort it.', size: u(0.028), bold: false, italic: false, font: 'Poppins', align: 'center', valign: 'middle', fit: true, invert: false },
       { id: elId(), type: 'qr', rot: 0, x: Math.round((W - u(0.24)) / 2), y: u(0.51), w: u(0.24), h: u(0.24), value: 'https://allsortsbyben.co.uk' },
-      { id: elId(), type: 'text', rot: 0, x: Math.round(W * 0.06), y: u(0.77), w: Math.round(W * 0.88), h: u(0.08), text: 'Scan for 10% off your next order\nallsortsbyben.co.uk', size: u(0.028), bold: false, italic: false, font: 'Poppins', align: 'center', valign: 'middle', fit: true, invert: false },
-      { id: elId(), type: 'text', rot: 0, x: Math.round(W * 0.1), y: u(0.87), w: Math.round(W * 0.8), h: u(0.08), text: 'CODE: EDIT ME', size: u(0.04), bold: true, italic: false, font: 'Poppins', align: 'center', valign: 'middle', fit: true, invert: true },
+      { id: elId(), type: 'text', role: 'offer', rot: 0, x: Math.round(W * 0.06), y: u(0.77), w: Math.round(W * 0.88), h: u(0.08), text: code ? `Scan for ${offer}\nallsortsbyben.co.uk` : 'allsortsbyben.co.uk', size: u(0.028), bold: false, italic: false, font: 'Poppins', align: 'center', valign: 'middle', fit: true, invert: false },
+      ...(code ? [{ id: elId(), type: 'text', role: 'code', rot: 0, x: Math.round(W * 0.1), y: u(0.87), w: Math.round(W * 0.8), h: u(0.08), text: `CODE: ${code}`, size: u(0.04), bold: true, italic: false, font: 'Poppins', align: 'center', valign: 'middle', fit: true, invert: true }] : []),
     ],
     data: null,
   };

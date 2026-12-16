@@ -1,4 +1,5 @@
 import { lzo1xCompress } from './lzo.js';
+import { readStatus, sizeForPrinter } from './queue.js';
 
 // Talking to the printer.
 // The Phomemo PM-241-BT speaks TSPL. Over Bluetooth it uses Bluetooth Classic (a serial port, SPP),
@@ -96,7 +97,7 @@ class SerialTransport {
       for (;;) {
         const { value, done } = await reader.read();
         if (done) break;
-        if (value && value.length) logBt(`printer says: ${Array.from(value.slice(0, 40), (b) => b.toString(16).padStart(2, '0')).join(' ')}`);
+        if (value && value.length) { this.onAnswer?.(value); logBt(`printer says: ${Array.from(value.slice(0, 40), (b) => b.toString(16).padStart(2, '0')).join(' ')}`); }
       }
     } catch (e) {
       logBt(`stopped listening: ${errText(e)}`);
@@ -104,7 +105,7 @@ class SerialTransport {
       this.listening = false;
     }
   }
-  async write(data) {
+  async write(data, sent) {
     await this.open();
     logBt(`sending ${data.length} bytes over Bluetooth Classic`);
     const writer = this.port.writable.getWriter();
@@ -113,6 +114,7 @@ class SerialTransport {
       for (let i = 0; i < data.length; i += chunk) {
         await writer.ready;
         await writer.write(data.subarray(i, i + chunk));
+        sent?.(Math.min(data.length, i + chunk));
       }
       await writer.ready;
       logBt(`all ${data.length} bytes sent over Bluetooth Classic`);
@@ -200,6 +202,7 @@ class BleTransport {
             const v = new Uint8Array(ev.target.value.buffer);
             const text = Array.from(v, (b) => (b >= 32 && b < 127 ? String.fromCharCode(b) : `<${b.toString(16).padStart(2, '0')}>`)).join('');
             if (!(v[0] === 1 && v.length === 2 && this.sending)) logBt(`printer says (${c.uuid.slice(4, 8)}): ${text.slice(0, 80)}`);
+            if (v.length === 1) this.onAnswer?.(v);
             this.replies = (this.replies || 0) + 1;
             // The printer's Bluetooth chip runs credit flow control: 01 n = "n more pieces welcome",
             // 02 lo hi = the biggest piece it takes. Sending exactly as fast as it asks is the quickest safe speed.
@@ -218,9 +221,9 @@ class BleTransport {
     await sleep(300); // give the printer a moment after connecting before sending
     logBt(`using ${this.channel} (${this.ch.properties.write ? 'with' : 'without'} response)`);
   }
-  async write(data) {
+  async write(data, onSent) {
     await this.open();
-    if (this.creditMode) return this.writeCredits(data);
+    if (this.creditMode) return this.writeCredits(data, onSent);
     logBt(`sending ${data.length} bytes on ${this.channel}`);
     const sizes = [240, 180, 100, 60, 20];
     let size = this.size ?? 0;
@@ -238,6 +241,7 @@ class BleTransport {
         const ahead = sent / RATE - (Date.now() - started);
         if (ahead > 0) await sleep(ahead);
         i += part.length;
+        onSent?.(i);
         fails = 0;
       } catch (e) {
         logBt(`  piece at ${i} (${part.length} bytes) failed: ${errText(e)}; link ${this.device.gatt.connected ? 'still up' : 'dropped'}`);
@@ -254,7 +258,7 @@ class BleTransport {
     this.withResp = withResp;
   }
   // Credit flow control: send a piece only while the printer has said it has room, as fast as it frees room.
-  async writeCredits(data) {
+  async writeCredits(data, onSent) {
     const piece = this.maxPiece || 240;
     const fast = !!this.ch.properties.writeWithoutResponse;
     logBt(`sending ${data.length} bytes on ${this.channel} (${piece}-byte pieces, as fast as the printer asks)`);
@@ -274,6 +278,7 @@ class BleTransport {
         if (fast) await this.ch.writeValueWithoutResponse(part);
         else await this.ch.writeValueWithResponse(part);
         i += part.length;
+        onSent?.(i);
       }
     } catch (e) {
       logBt(`sending failed: ${errText(e)}`);
@@ -323,10 +328,13 @@ class UsbTransport {
     }
     throw new Error('No USB print channel found on this device.');
   }
-  async write(data) {
+  async write(data, sent) {
     await this.open();
     const chunk = 16384;
-    for (let i = 0; i < data.length; i += chunk) await this.device.transferOut(this.ep, data.subarray(i, i + chunk));
+    for (let i = 0; i < data.length; i += chunk) {
+      await this.device.transferOut(this.ep, data.subarray(i, i + chunk));
+      sent?.(Math.min(data.length, i + chunk));
+    }
   }
   async close() { try { await this.device.close(); } catch { /* ignore */ } }
 }
@@ -367,10 +375,73 @@ export class Printer {
     }
   }
   async disconnect() { if (this.t) await this.t.close(); this.t = null; this.emit(); }
-  async send(bytes) {
+  // Send a run one label at a time. If the link drops only the label being sent is tried again, so the ones already out
+  // don't print twice. `build` turns a planned send (queue.js planChunks) into bytes. A failure carries `next`: the first
+  // label that hasn't gone.
+  async sendLabels(chunks, build, { progress, stopped } = {}) {
+    for (const c of chunks) {
+      if (stopped?.()) return { done: false, next: c.first };
+      const bytes = build(c);
+      progress?.(c, 0);
+      try {
+        await this.send(bytes, (n) => progress?.(c, n / bytes.length));
+      } catch (e) {
+        e.next = c.first;
+        throw e;
+      }
+    }
+    return { done: true };
+  }
+  // Ask the printer how it is. null: it didn't answer (not every printer can).
+  async status(ms = 1500) {
+    const t = this.t;
+    if (!t || t.kind === 'usb') return null;
+    let timer;
+    try {
+      const answer = new Promise((resolve) => {
+        t.onAnswer = (v) => { if (v.length === 1) resolve(v[0]); };
+        timer = setTimeout(() => resolve(null), ms);
+      });
+      await this.settle();
+      await t.write(new Uint8Array([0x1b, 0x21, 0x3f]));
+      const byte = await answer;
+      if (byte === null) return null;
+      const s = readStatus(byte);
+      logBt(`status ${byte.toString(16).padStart(2, '0')}: ${s.text}`);
+      return s;
+    } catch (e) {
+      logBt(`couldn't ask for the printer's status: ${errText(e)}`);
+      return null;
+    } finally {
+      clearTimeout(timer);
+      t.onAnswer = null;
+    }
+  }
+  // If the link dropped part-way through a label, the printer may still be waiting for the rest of its picture and would
+  // swallow the start of whatever comes next. So first fill up what it's owed with blank dots and end the line. Nothing
+  // prints from it, because the half label never got its PRINT, and the next label starts by clearing the page.
+  async settle() {
+    if (!this.owed) return;
+    const pad = new Uint8Array(this.owed + 2).fill(0xff);
+    pad.set([13, 10], this.owed);
+    let at = 0;
+    logBt(`finishing off the label that was cut short (${this.owed} bytes)`);
+    try { await this.t.write(pad, (n) => { at = n; }); } finally { this.owed = Math.max(0, this.owed - at); }
+  }
+  async push(bytes, sent) {
+    await this.settle();
+    let at = 0;
+    try {
+      await this.t.write(bytes, (n) => { at = n; sent?.(n); });
+    } catch (e) {
+      if (at) this.owed = bytes.length - at + 512; // a little over, for a piece that was lost on the way
+      throw e;
+    }
+  }
+  async send(bytes, sent) {
     if (!this.t) throw new Error('No printer connected');
     try {
-      await this.t.write(bytes);
+      await this.push(bytes, sent);
     } catch (e) {
       logBt(`print failed: ${errText(e)}; trying once more`);
       // One reconnect attempt (printer may have slept). If that fails too, it shows as not connected, so the next
@@ -378,11 +449,12 @@ export class Printer {
       try { await this.t.close(); } catch { /* ignore */ }
       await sleep(400);
       try {
-        await this.t.write(bytes);
+        await this.push(bytes, sent);
       } catch (e2) {
+        logBt(`second try failed: ${errText(e2)}`);
         this.t = null;
         this.emit();
-        throw new Error(`the printer didn’t answer (${(e2 && e2.message) || e2}). Tap Connect printer and choose it again`);
+        throw new Error('the printer stopped answering');
       }
     }
   }
@@ -407,7 +479,8 @@ export function buildTspl(pages, opts) {
     txt('REFERENCE 0,0\r\n');
     txt('OFFSET 0 mm\r\n');
     if (opts.offsetYmm) txt(`SHIFT ${Math.round((opts.offsetYmm / 25.4) * 203)}\r\n`);
-    txt(`SIZE ${Math.max(1, Math.round(opts.wMm))} mm,${Math.max(1, Math.round(opts.hMm))} mm\r\n`);
+    const sz = sizeForPrinter({ w: opts.wMm, h: opts.hMm }, opts.exactSmall !== false);
+    txt(`SIZE ${sz.w} mm,${sz.h} mm\r\n`);
     if (opts.gapType === 'continuous') txt('GAP 0.00 mm,0.00 mm\r\n');
     else if (opts.gapType === 'bline') txt(`BLINE ${mm2(opts.gapMm)} mm,0.00 mm\r\n`);
     else txt(`GAP ${mm2(opts.gapMm)} mm,0.00 mm\r\n`);
@@ -458,5 +531,6 @@ function shiftRaster(m, xOff) {
 export function buildFeed(opts) {
   const enc = new TextEncoder();
   const mm2 = (n) => (Math.round(n * 100) / 100).toFixed(2);
-  return enc.encode(`\r\nSIZE ${Math.round(opts.wMm)} mm,${Math.round(opts.hMm)} mm\r\nGAP ${mm2(opts.gapMm)} mm,0.00 mm\r\nFORMFEED\r\n`);
+  const sz = sizeForPrinter({ w: opts.wMm, h: opts.hMm }, opts.exactSmall !== false);
+  return enc.encode(`\r\nSIZE ${sz.w} mm,${sz.h} mm\r\nGAP ${mm2(opts.gapMm)} mm,0.00 mm\r\nFORMFEED\r\n`);
 }

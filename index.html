@@ -39,7 +39,7 @@
       <button class="action neon" id="actLabel">
         <span class="action-icon">⇲</span>
         <span class="action-title">Shipping label</span>
-        <span class="action-sub">Open a PDF or screenshot — auto-cropped to fit</span>
+        <span class="action-sub">Open one or more PDFs or screenshots. Each is cropped to fit</span>
       </button>
       <button class="action" id="actDesign">
         <span class="action-icon">✎</span>
@@ -57,7 +57,7 @@
         <span class="action-sub">Check the printer is working</span>
       </button>
     </section>
-    <input type="file" id="fileInput" accept="application/pdf,image/*" hidden>
+    <input type="file" id="fileInput" accept="application/pdf,image/*" multiple hidden>
 
     <div id="installBanner" class="install-banner" hidden>
       <span>Add ASBB Print to your home screen for one-tap access.</span>
@@ -67,6 +67,15 @@
       <span>You've saved new projects. Back them up so they're safe if Chrome data is cleared.</span>
       <button class="btn small" id="backupNowBtn">Back up</button>
     </div>
+
+    <div id="draftBox"></div>
+
+    <section class="projects" id="recentSection" hidden>
+      <div class="section-head"><h2>Recent prints</h2><button class="btn ghost small" id="recentClear">Clear</button></div>
+      <div id="recentList"></div>
+      <button class="btn ghost small" id="recentMore" hidden>Show all</button>
+      <p class="hint small">Kept on this phone only, and cleared after 7 days because labels have buyers' addresses on.</p>
+    </section>
 
     <section class="projects">
       <div class="section-head">
@@ -98,6 +107,16 @@
     <div id="jobBusy" class="busy" hidden>Working…</div>
 
     <div class="panel" id="jobControls">
+      <div class="field" id="filesField">
+        <div id="filesList" class="files" hidden></div>
+        <div class="row-btns"><button class="btn ghost small" id="addFiles">Add more labels</button></div>
+        <p class="hint small" id="ownHint" hidden>Crop and turn are for the file you're looking at. Everything else is for all of them.</p>
+      </div>
+      <div class="field" id="presetField">
+        <span>Where's it from?</span>
+        <div class="seg" id="presetSeg"><button data-v="ebay">eBay</button><button data-v="vinted">Vinted</button><button data-v="royalmail">Royal Mail</button><button data-v="evri">Evri</button></div>
+        <p class="hint small" id="presetHint"></p>
+      </div>
       <label class="field"><span>Label size</span><select id="jobSize"></select></label>
       <div class="field" id="cropField">
         <span>Crop</span>
@@ -168,9 +187,25 @@
   <div id="cropModal" class="modal" hidden>
     <div class="modal-card wide">
       <div class="modal-head"><h2>Adjust crop</h2><button class="icon-btn" data-close aria-label="Close">✕</button></div>
-      <p class="hint">Drag the box to move it, drag the corners to resize. Applies to every page.</p>
+      <p class="hint">Drag the box to move it, drag the corners to resize. Applies to every page of this file.</p>
       <div class="crop-wrap"><canvas id="cropCanvas"></canvas></div>
       <div class="modal-foot"><button class="btn ghost" id="cropReset">Whole page</button><button class="btn primary" id="cropDone">Done</button></div>
+    </div>
+  </div>
+
+  <!-- PRINTING -->
+  <div id="printSheet" class="modal" data-keep hidden>
+    <div class="modal-card small" role="dialog" aria-labelledby="psTitle">
+      <div class="modal-head"><h2 id="psTitle">Printing</h2></div>
+      <div class="bar"><i id="psBar"></i></div>
+      <p class="hint" id="psText" aria-live="polite"></p>
+      <div id="psSending" class="modal-foot"><button class="btn" id="psStop">Stop</button></div>
+      <div id="psPaused" hidden>
+        <label class="field" id="psFromField"><span>Carry on from label</span>
+          <div class="stepper"><button id="psMinus" aria-label="Earlier label">−</button><input id="psFrom" type="number" min="1" value="1" inputmode="numeric"><button id="psPlus" aria-label="Later label">+</button></div>
+        </label>
+        <div class="modal-foot"><button class="btn ghost" id="psEnd">Finish here</button><button class="btn primary" id="psGo">Carry on</button></div>
+      </div>
     </div>
   </div>
 
@@ -193,7 +228,9 @@
         <div class="row-btns">
           <button class="btn ghost small" id="testPrint">Test print</button>
           <button class="btn ghost small" id="feedBtn">Feed one label</button>
+          <button class="btn ghost small" id="askPrinter">Check printer</button>
         </div>
+        <p class="hint small" id="askOut">“Check printer” finds out if your printer can tell the app it's out of labels or the lid is open.</p>
         <details class="btlog">
           <summary>Bluetooth log</summary>
           <pre id="btLog"></pre>
@@ -222,6 +259,7 @@
       <label class="field"><span>Printer language</span>
         <select id="sFormat"><option value="plain">Standard TSPL (default, works with the PM-241)</option><option value="lzo">Compressed (some Phomemo printers)</option></select>
       </label>
+      <label class="check"><input type="checkbox" id="sExact"> Send exact sizes for small labels (turn off if they start to drift)</label>
       <label class="check"><input type="checkbox" id="sFlip"> Print upside down (flip 180°)</label>
       <label class="check"><input type="checkbox" id="sInvert"> Test print came out as a negative (fix colours)</label>
 
@@ -232,6 +270,7 @@
         <button class="btn ghost small" id="importBtn">Restore backup</button>
       </div>
       <input type="file" id="importInput" accept="application/json,.json" hidden>
+      <p class="hint small" id="storeState"></p>
       <p class="hint small">ASBB Print works in Chrome on Android and in Chrome or Edge on a computer. iPhone and iPad browsers can't connect to Bluetooth printers.</p>
       <p class="hint small">Version <span id="appVersion"></span> · <a href="https://allsortsbyben.co.uk" target="_blank" rel="noopener">allsortsbyben.co.uk</a></p>
     </div>
@@ -242,6 +281,26 @@
     <div class="modal-card small">
       <div class="modal-head"><h2 id="menuTitle">Project</h2><button class="icon-btn" data-close aria-label="Close">✕</button></div>
       <div class="stack" id="menuItems"></div>
+    </div>
+  </div>
+
+  <!-- SLIP CODE -->
+  <div id="codeModal" class="modal" hidden>
+    <div class="modal-card small">
+      <div class="modal-head"><h2>Discount code for your slip</h2><button class="icon-btn" data-close aria-label="Close">✕</button></div>
+      <p class="hint">Type the code buyers should use next time. You'll only be asked once.</p>
+      <label class="field"><span>Code</span><input type="text" id="codeInput" autocomplete="off" autocapitalize="characters" maxlength="24"></label>
+      <label class="field"><span>What it gives them</span><input type="text" id="codeOffer" value="10% off your next order" maxlength="40"></label>
+      <div class="modal-foot"><button class="btn ghost" id="codeNone">Leave it off</button><button class="btn primary" id="codeUse">Use this code</button></div>
+    </div>
+  </div>
+
+  <!-- QUESTION -->
+  <div id="askModal" class="modal" hidden>
+    <div class="modal-card small" role="dialog" aria-labelledby="askTitle">
+      <div class="modal-head"><h2 id="askTitle"></h2><button class="icon-btn" data-close aria-label="Close">✕</button></div>
+      <p class="hint" id="askText"></p>
+      <div class="stack" id="askBtns" style="margin-top:14px"></div>
     </div>
   </div>
 

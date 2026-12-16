@@ -35,7 +35,7 @@ export function makeCanvas(w, h) {
 }
 
 // ---------- loading ----------
-// Returns { count, page(i) -> Promise<canvas> } so long PDFs are rendered one page at a time.
+// Returns { count, page(i) -> Promise<canvas>, free() } so long PDFs are rendered one page at a time.
 export async function openSource(file) {
   const isPdf = file.type === 'application/pdf' || /\.pdf$/i.test(file.name || '');
   if (isPdf) {
@@ -62,15 +62,23 @@ export async function openSource(file) {
         cache.set(i, c);
         return c;
       },
+      free() { cache.clear(); },
     };
   }
-  const img = await loadImage(file);
-  const c = makeCanvas(img.naturalWidth || img.width, img.naturalHeight || img.height);
-  const ctx = c.getContext('2d');
-  ctx.fillStyle = '#fff';
-  ctx.fillRect(0, 0, c.width, c.height);
-  ctx.drawImage(img, 0, 0);
-  return { kind: 'image', count: 1, page: async () => c };
+  let canvas = null;
+  const page = async () => {
+    if (canvas) return canvas;
+    const img = await loadImage(file);
+    const c = makeCanvas(img.naturalWidth || img.width, img.naturalHeight || img.height);
+    const ctx = c.getContext('2d');
+    ctx.fillStyle = '#fff';
+    ctx.fillRect(0, 0, c.width, c.height);
+    ctx.drawImage(img, 0, 0);
+    canvas = c;
+    return c;
+  };
+  await page(); // a picture that won't open should say so now, not when printing
+  return { kind: 'image', count: 1, page, free() { canvas = null; } };
 }
 
 export function loadImage(src) {
@@ -202,16 +210,16 @@ export function composeLabel(src, crop, dots, opts) {
     const s = opts.fit === 'fill' ? Math.max(availW / cw, availH / ch) : Math.min(availW / cw, availH / ch);
     sx = sy = s;
   }
+  const dw = (sideways ? sy : sx) * crop.w;
+  const dh = (sideways ? sx : sy) * crop.h;
   ctx.save();
   ctx.beginPath();
-  ctx.rect(m, m, availW, availH);
+  ctx.rect(m, m, dots.w - 2 * m, dots.h - 2 * m);
   ctx.clip();
   ctx.translate(dots.w / 2, dots.h / 2);
   ctx.rotate((rot * Math.PI) / 180);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
-  const dw = (sideways ? sy : sx) * crop.w;
-  const dh = (sideways ? sx : sy) * crop.h;
   ctx.drawImage(src, crop.x, crop.y, crop.w, crop.h, -dw / 2, -dh / 2, dw, dh);
   ctx.restore();
   return out;
@@ -219,7 +227,9 @@ export function composeLabel(src, crop, dots, opts) {
 
 // ---------- black & white ----------
 // mode: 'sharp' (threshold, best for barcodes/text) or 'photo' (dithered)
-export function toMono(canvas, mode = 'sharp', level = 160) {
+// cleanEdges: a greyish dot touching solid black is only the soft edge of a bar or letter, so it's judged at the halfway
+// point whatever the darkness is set to. Otherwise every bar of a barcode comes out a little too wide.
+export function toMono(canvas, mode = 'sharp', level = 160, cleanEdges = false) {
   const w = canvas.width, h = canvas.height;
   const ctx = canvas.getContext('2d', { willReadFrequently: true });
   const id = ctx.getImageData(0, 0, w, h);
@@ -247,7 +257,10 @@ export function toMono(canvas, mode = 'sharp', level = 160) {
       }
     }
   } else {
-    for (let i = 0; i < g.length; i++) black[i] = g[i] < level ? 1 : 0;
+    for (let i = 0; i < g.length; i++) {
+      black[i] = g[i] < level ? 1 : 0;
+      if (cleanEdges && black[i] && g[i] >= 128 && (g[i - 1] < 64 || g[i + 1] < 64 || g[i - w] < 64 || g[i + w] < 64)) black[i] = 0;
+    }
   }
   return packBits(black, w, h);
 }

@@ -4,6 +4,8 @@ Free label printing for the **Phomemo PM-241-BT** (and other TSPL thermal label 
 
 ## What it does
 - **Shipping labels with auto-crop**: open or share an eBay, Vinted, Royal Mail or Evri PDF or screenshot; ASBB Print finds the label, rotates and fits it to 4×6 (or any size), then prints. "Try next area" and "Adjust crop" fix the odd awkward page.
+- **Several labels at once**: pick or share more than one file and print them in one go, with a progress count, Stop, and "Carry on from label" if Bluetooth drops.
+- **Remembered settings** for eBay, Vinted, Royal Mail and Evri, and **recent prints** to print again (kept on the phone only, cleared after 7 days).
 - **Label designer**: text, logos, pictures, QR codes, barcodes, boxes and lines. Print one label per row from a CSV spreadsheet, or add auto-numbering with `{{n}}`.
 - **Saved projects** with one-tap reprint, pinning, search, and backup/restore to a file.
 - **Packing slip** built in, and can print automatically after each label.
@@ -19,6 +21,9 @@ Free label printing for the **Phomemo PM-241-BT** (and other TSPL thermal label 
 1. Pair the printer in your phone's Bluetooth settings (it shows as `PM-241…`).
 2. Open ASBB Print, tap **Connect printer → Connect Bluetooth printer** and choose it.
 3. Tap **Test print**. The bar should print solid black. If it prints white-on-black, tick "negative" in Settings; if it's upside down, tick "flip".
+
+## Checks
+`node --test tests/queue.test.mjs` and `python tests/app_test.py` (needs Python with playwright and reportlab). The second runs the whole app in a browser against a pretend Bluetooth printer.
 
 ## Hosting
 Plain static files. GitHub Pages: Settings → Pages → deploy from branch `main`, folder `/`.

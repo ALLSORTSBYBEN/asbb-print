@@ -181,3 +181,34 @@ input[type="range"] { width: 100%; accent-color: var(--pink); }
 }
 .btlog summary { cursor: pointer; font-size: 13px; color: var(--muted); padding: 6px 0; }
 .btlog pre { max-height: 220px; overflow: auto; font-size: 11px; line-height: 1.4; white-space: pre-wrap; word-break: break-word; background: rgba(127,127,127,.12); border-radius: 8px; padding: 8px; margin: 4px 0 8px; }
+
+/* recent prints, files in a job, print progress */
+.rec { display: flex; align-items: center; gap: 8px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+.rec-open { flex: 1; min-width: 0; display: flex; align-items: center; gap: 10px; background: none; border: 0; padding: 0; text-align: left; }
+.rec-open img { width: 34px; height: 46px; object-fit: contain; background: #fff; border-radius: 4px; flex: none; }
+.rec-text { min-width: 0; display: flex; flex-direction: column; gap: 2px; font-size: 14px; }
+.rec-text b { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rec-text small { color: var(--muted); font-size: 12px; }
+.rec .btn { flex: none; }
+.rec-x { font-size: 15px; color: var(--muted); flex: none; }
+#recentMore { margin-top: 10px; }
+#recentSection .hint { margin-top: 10px; }
+.files { display: flex; flex-wrap: wrap; gap: 6px; }
+.files span { display: inline-flex; max-width: 100%; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.files span.on { border-color: var(--cyan); }
+.files button { background: none; border: 0; padding: 9px 10px; font-size: 13px; color: var(--text); min-width: 36px; }
+.files button:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.files button:last-child { color: var(--muted); flex: none; }
+.bar { height: 8px; border-radius: 99px; background: #1b1b26; overflow: hidden; margin: 8px 0 12px; }
+.bar i { display: block; height: 100%; width: 0; background: var(--grad); transition: width .2s linear; }
+#psPaused { margin-top: 14px; }
+
+/* the narrowest phones */
+@media (max-width: 359px) {
+  .topbar { padding: 12px 10px; }
+  .brand-logo { height: 20px; }
+  .brand { gap: 6px; }
+  .brand-word { font-size: 12px; letter-spacing: .12em; }
+  .chip { padding: 7px 9px; font-size: 12px; max-width: 40vw; }
+  .rec .btn { padding: 8px; }
+}

@@ -1,13 +1,14 @@
 // ASBB Print: app shell, views and glue.
-import { projects, uid, loadSettings, saveSettings, exportBackup, importBackup } from './store.js';
+import { projects, drafts, recent, keepStorage, uid, loadSettings, saveSettings, exportBackup, readBackup, restoreProjects } from './store.js';
 import {
   SIZES, sizeById, labelDots, mmToDots, openSource, findCropAreas, composeLabel, toMono, monoToCanvas,
   thumbFromMono, makeCanvas, packBits,
 } from './image.js';
 import { Printer, buildTspl, buildFeed, support, btLog } from './printer.js';
-import { Editor, renderDesign, newElement, packingSlipDesign, googleReviewDesign, parseCsv, FONTS, elId } from './designer.js';
+import { Editor, renderDesign, newElement, packingSlipDesign, googleReviewDesign, parseCsv, FONTS, elId, resizeDesign, fitDesign, needsCode, setSlipCode, withoutPlaceholder } from './designer.js';
+import { planChunks, totalLabels, staleRecent, backupClash } from './queue.js';
 
-const VERSION = '1.2.8';
+const VERSION = '1.3.0';
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -49,25 +50,26 @@ function persist() { saveSettings(settings); }
 function openModal(id) { $(id).hidden = false; }
 function closeModal(id) { $(id).hidden = true; }
 for (const m of $$('.modal')) {
-  m.addEventListener('click', (e) => { if (e.target === m || e.target.closest('[data-close]')) m.hidden = true; });
+  m.addEventListener('click', (e) => { if ((e.target === m && !m.hasAttribute('data-keep')) || e.target.closest('[data-close]')) { m.hidden = true; m.dispatchEvent(new Event('closed')); } });
 }
 
 // ---------- navigation ----------
 function show(view) {
   for (const v of ['home', 'job', 'design']) $(`#view-${v}`).hidden = v !== view;
   window.scrollTo(0, 0);
-  if (view === 'home') renderProjects();
+  if (view === 'home') { renderProjects(); renderDrafts(); renderRecent(); reloadIfIdle(); }
 }
 let viewStack = ['home'];
 function go(view) { viewStack.push(view); history.pushState({ view }, ''); show(view); }
 function back() { if (viewStack.length > 1) history.back(); else show('home'); }
 window.addEventListener('popstate', () => {
+  saveDraft();
   viewStack.pop();
   if (!viewStack.length) viewStack = ['home'];
   show(viewStack[viewStack.length - 1]);
 });
 for (const b of $$('[data-back]')) b.addEventListener('click', back);
-$('#homeBtn').addEventListener('click', () => { while (viewStack.length > 1) { viewStack.pop(); } history.replaceState({ view: 'home' }, ''); show('home'); });
+$('#homeBtn').addEventListener('click', () => { saveDraft(); while (viewStack.length > 1) { viewStack.pop(); } history.replaceState({ view: 'home' }, ''); show('home'); });
 
 // ---------- printer status ----------
 function updatePrinterUi() {
@@ -135,30 +137,180 @@ async function ensurePrinter() {
 function printOpts(size) {
   return {
     wMm: size.w, hMm: size.h, gapType: settings.gapType, gapMm: settings.gapMm, density: settings.density, speed: settings.speed,
-    offsetXmm: settings.offsetXmm, offsetYmm: settings.offsetYmm, flip: settings.flip, invert: settings.invert, format: settings.format,
+    offsetXmm: settings.offsetXmm, offsetYmm: settings.offsetYmm, flip: settings.flip, invert: settings.invert, format: settings.format, exactSmall: settings.exactSmall,
   };
 }
 
+// ---------- printing ----------
 let printing = false;
-async function sendPages(pages, size) {
-  if (printing) return false;
-  if (!pages.length) { toast('Nothing to print', true); return false; }
+let run = null; // the print run on screen: { items, size, total, title, keep, from, stop, recentId }
+
+// items: [{ mono, copies, size? }] in printing order. Resolves true once every label has gone to the printer.
+async function sendPages(items, size, { title = 'Label', keep = true } = {}) {
+  if (printing) { toast('Still printing the last one', true); return false; }
+  if (!items.length) { toast('Nothing to print', true); return false; }
   if (!(await ensurePrinter())) return false;
+  run = { items, size, total: totalLabels(items), title, keep, from: 1, stop: false, recentId: '' };
+  return doRun();
+}
+
+async function doRun() {
+  if (printing || !run) return false;
+  const r = run;
   printing = true;
+  if (!(await ensurePrinter())) { printing = false; return false; }
+  r.stop = false;
   const chip = $('#printerChip');
   chip.classList.add('busy');
+  sheetSending(r, { first: r.from, last: r.from }, 0);
+  // Keep the screen on: Android can drop the Bluetooth link when it goes off.
+  const awake = await navigator.wakeLock?.request('screen').catch(() => null);
+  let sent = r.from - 1;
   try {
-    toast('Sending to printer…', false, 60000);
-    await printer.send(buildTspl(pages, printOpts(size)));
-    toast(`Printed ${pages.reduce((n, p) => n + (p.copies || 1), 0)} label${pages.length > 1 || (pages[0].copies || 1) > 1 ? 's' : ''} ✓`);
+    if (settings.statusWorks) {
+      const s = await printer.status();
+      if (s && !s.ok) throw Object.assign(new Error(s.text), { next: r.from, printerSays: true });
+    }
+    const res = await printer.sendLabels(planChunks(r.items, r.from), (c) => buildTspl([c], printOpts(c.size || r.size)), {
+      stopped: () => r.stop,
+      progress: (c, part) => { if (part >= 1) sent = c.last; sheetSending(r, c, part); },
+    });
+    if (!res.done) { r.from = res.next; sheetPaused(r, ''); return false; }
+    closeModal('#printSheet');
+    run = null;
+    toast(`Sent to printer ✓ ${r.total} label${r.total === 1 ? '' : 's'}`);
+    if (settings.statusWorks) setTimeout(askAfter, 2500);
     return true;
   } catch (e) {
-    toast(`Couldn’t print: ${e.message || e}. Check the printer is on and close by.`, true, 6000);
+    r.from = e.next || r.from;
+    sheetPaused(r, e.printerSays ? `The printer says ${e.message}.` : `It stopped: ${e.message || e}.`);
     return false;
   } finally {
     printing = false;
+    awake?.release().catch(() => {});
     chip.classList.remove('busy');
+    if (sent > 0 && r.keep) await keepRecent(r);
+    setTimeout(reloadIfIdle, 4000);
   }
+}
+
+// Once the last label has had time to start, see whether the printer has a problem to report.
+async function askAfter() {
+  if (printing || !printer.connected) return;
+  const s = await printer.status();
+  if (s && !s.ok) toast(`The printer says ${s.text}. Check the last labels came out.`, true, 8000);
+}
+
+function sheetSending(r, c, part) {
+  $('#psTitle').textContent = r.total === 1 ? 'Sending your label' : c.last > c.first ? `Labels ${c.first} to ${c.last} of ${r.total}` : `Label ${c.first} of ${r.total}`;
+  $('#psText').textContent = r.stop ? `Stopping after ${c.last > c.first ? 'these' : 'this one'}…` : r.title;
+  const done = (c.first - 1 + (c.last - c.first + 1) * part) / r.total;
+  $('#psBar').style.width = `${Math.round(done * 100)}%`;
+  $('#psPaused').hidden = true;
+  $('#psSending').hidden = r.total === 1;
+  $('#psStop').disabled = r.stop;
+  openModal('#printSheet');
+}
+function sheetPaused(r, why) {
+  const out = r.from - 1;
+  $('#psTitle').textContent = why ? 'Printing stopped' : 'Stopped';
+  const what = out
+    ? `${out} of ${r.total} labels went to the printer. Check what came out, then carry on from the next one you need.`
+    : `${r.total === 1 ? 'Your label didn’t go.' : 'No labels went.'} Check the printer is on and close by, then try again.`;
+  $('#psText').textContent = why ? `${why} ${what}` : what;
+  $('#psBar').style.width = `${Math.round((out / r.total) * 100)}%`;
+  $('#psFrom').value = r.from; $('#psFrom').max = r.total;
+  $('#psFromField').hidden = r.total === 1;
+  $('#psGo').textContent = out ? 'Carry on' : 'Try again';
+  $('#psSending').hidden = true;
+  $('#psPaused').hidden = false;
+  openModal('#printSheet');
+}
+const setFrom = (n) => { if (run) { run.from = Math.max(1, Math.min(run.total, Math.round(Number(n) || 1))); $('#psFrom').value = run.from; } };
+$('#psStop').addEventListener('click', () => { if (run) { run.stop = true; $('#psStop').disabled = true; $('#psText').textContent = 'Stopping after the label being sent…'; } });
+$('#psMinus').addEventListener('click', () => setFrom(run.from - 1));
+$('#psPlus').addEventListener('click', () => setFrom(run.from + 1));
+$('#psFrom').addEventListener('change', (e) => setFrom(e.target.value));
+$('#psGo').addEventListener('click', () => { setFrom($('#psFrom').value); doRun(); });
+$('#psEnd').addEventListener('click', () => { run = null; closeModal('#printSheet'); reloadIfIdle(); });
+
+// Ask the printer how it is (Settings). If it can answer, every print checks first from then on.
+$('#askPrinter').addEventListener('click', async () => {
+  if (printing || !(await ensurePrinter())) return;
+  const out = $('#askOut');
+  out.textContent = 'Asking…';
+  const s = await printer.status(2500);
+  settings.statusWorks = !!s; persist();
+  out.textContent = s ? `It answered: ${s.text}. ASBB Print will now check before each print and warn you.` : 'It didn’t answer, so ASBB Print can’t warn you about empty rolls or an open lid. Printing still works as normal.';
+});
+
+// ---------- recent prints ----------
+async function keepRecent(r) {
+  if (r.recentId || r.items.length > 100) return; // already kept, or too big to be worth the space
+  try {
+    const size = { id: r.size.id, name: r.size.name, w: r.size.w, h: r.size.h };
+    const rec = { id: uid(), at: Date.now(), title: r.title, size, total: r.total, items: r.items.map((i) => ({ mono: i.mono, copies: i.copies || 1, ...(i.size ? { size: i.size } : {}) })), thumb: await thumbFromMono(r.items[0].mono) };
+    r.recentId = rec.id;
+    await recent.put(rec);
+    await renderRecent();
+  } catch (e) { console.warn('recent print not kept', e); }
+}
+async function tidyRecent() {
+  const list = await recent.all();
+  const old = new Set(staleRecent(list));
+  for (const id of old) await recent.remove(id);
+  return list.filter((r) => !old.has(r.id));
+}
+let recentAll = false;
+let recentUrls = [];
+function whenText(at) {
+  const d = new Date(at), today = new Date();
+  const days = Math.round((new Date(today.toDateString()) - new Date(d.toDateString())) / 864e5);
+  const t = d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  return `${days === 0 ? 'Today' : days === 1 ? 'Yesterday' : d.toLocaleDateString('en-GB', { weekday: 'long' })} ${t}`;
+}
+async function renderRecent() {
+  const list = await tidyRecent().catch(() => []);
+  $('#recentSection').hidden = !list.length;
+  for (const u of recentUrls) URL.revokeObjectURL(u);
+  recentUrls = [];
+  $('#recentList').innerHTML = (recentAll ? list : list.slice(0, 3)).map((r) => {
+    const src = r.thumb instanceof Blob ? URL.createObjectURL(r.thumb) : '';
+    if (src) recentUrls.push(src);
+    return `<div class="rec" data-id="${esc(r.id)}">
+      <button class="rec-open" data-look aria-label="Look at ${esc(r.title)}">${src ? `<img src="${src}" alt="">` : ''}<span class="rec-text"><b>${esc(r.title)}</b><small>${r.total} label${r.total === 1 ? '' : 's'} · ${whenText(r.at)}</small></span></button>
+      <button class="btn primary small" data-again>Print again</button>
+      <button class="icon-btn rec-x" data-x aria-label="Remove ${esc(r.title)}">✕</button></div>`;
+  }).join('');
+  $('#recentMore').hidden = list.length <= 3;
+  $('#recentMore').textContent = recentAll ? 'Show fewer' : `Show all ${list.length}`;
+}
+$('#recentMore').addEventListener('click', () => { recentAll = !recentAll; renderRecent(); });
+$('#recentClear').addEventListener('click', async () => {
+  if (await choose('Clear recent prints?', 'This removes them from this phone and can’t be undone. Your saved projects stay.', [['yes', 'Clear them'], ['', 'Keep them']])) { await recent.clear(); renderRecent(); }
+});
+$('#recentList').addEventListener('click', async (e) => {
+  const id = e.target.closest('.rec')?.dataset.id;
+  const r = id && await recent.get(id).catch(() => null);
+  if (!r) return;
+  if (e.target.closest('[data-x]')) { await recent.remove(id); renderRecent(); }
+  else if (e.target.closest('[data-again]')) sendPages(r.items, r.size, { title: r.title, keep: false });
+  else if (e.target.closest('[data-look]')) openJobFromRecent(r);
+});
+
+// ---------- a question with big buttons ----------
+// options: [[value, label]...]. Resolves the value pressed, or '' if it's closed.
+function choose(title, text, options) {
+  return new Promise((resolve) => {
+    $('#askTitle').textContent = title;
+    $('#askText').textContent = text;
+    $('#askBtns').innerHTML = options.map(([v, t], i) => `<button class="btn ${i === 0 ? 'primary' : 'ghost'}" data-v="${esc(v)}">${esc(t)}</button>`).join('');
+    const shut = () => end('');
+    const end = (v) => { closeModal('#askModal'); $('#askModal').removeEventListener('closed', shut); resolve(v); };
+    $('#askModal').addEventListener('closed', shut);
+    $('#askBtns').onclick = (e) => { const b = e.target.closest('[data-v]'); if (b) end(b.dataset.v); };
+    openModal('#askModal');
+  });
 }
 
 // ---------- test print ----------
@@ -191,7 +343,7 @@ function testPattern(size) {
 }
 async function testPrint() {
   const size = sizeById(settings.sizeId, settings.customSizes);
-  await sendPages([{ mono: testPattern(size), copies: 1 }], size);
+  await sendPages([{ mono: testPattern(size), copies: 1 }], size, { title: 'Test print', keep: false });
 }
 $('#actTest').addEventListener('click', testPrint);
 $('#testPrint').addEventListener('click', testPrint);
@@ -210,6 +362,8 @@ function openSettings() {
   $('#sOffX').value = settings.offsetXmm; $('#sOffY').value = settings.offsetYmm;
   $('#sFlip').checked = settings.flip; $('#sInvert').checked = settings.invert;
   $('#sFormat').value = settings.format || 'plain';
+  $('#sExact').checked = settings.exactSmall;
+  showStorage();
   $('#installBtn2').hidden = !installEvt;
   renderCustomSizes();
   updatePrinterUi();
@@ -226,6 +380,7 @@ $('#sOffX').addEventListener('change', (e) => { settings.offsetXmm = Number(e.ta
 $('#sOffY').addEventListener('change', (e) => { settings.offsetYmm = Number(e.target.value) || 0; persist(); });
 $('#sFlip').addEventListener('change', (e) => { settings.flip = e.target.checked; persist(); });
 $('#sInvert').addEventListener('change', (e) => { settings.invert = e.target.checked; persist(); });
+$('#sExact').addEventListener('change', (e) => { settings.exactSmall = e.target.checked; persist(); });
 $('#sFormat').addEventListener('change', (e) => { settings.format = e.target.value; persist(); });
 function renderCustomSizes() {
   $('#customList').innerHTML = settings.customSizes.map((s) => `<span>${esc(s.name)} <button data-del="${esc(s.id)}" aria-label="Remove ${esc(s.name)}">✕</button></span>`).join('');
@@ -272,7 +427,21 @@ $('#importBtn').addEventListener('click', () => $('#importInput').click());
 $('#importInput').addEventListener('change', async (e) => {
   const f = e.target.files[0]; e.target.value = '';
   if (!f) return;
-  try { const n = await importBackup(f); toast(`Restored ${n} project${n === 1 ? '' : 's'}`); renderProjects(); } catch (err) { toast(err.message, true, 5000); }
+  try {
+    let list = await readBackup(f);
+    const newer = backupClash(await projects.all(), list);
+    if (newer.length) {
+      const names = newer.slice(0, 5).map((p) => `“${p.name}”`).join(', ') + (newer.length > 5 ? ` and ${newer.length - 5} more` : '');
+      const answer = await choose('Newer on this phone', `You’ve changed ${newer.length === 1 ? 'this label' : 'these labels'} since the backup was made: ${names}.`, [
+        ['keep', 'Keep the newer ones, restore the rest'], ['all', 'Replace them with the backup'], ['', 'Cancel'],
+      ]);
+      if (!answer) return;
+      if (answer === 'keep') { const skip = new Set(newer.map((p) => p.id)); list = list.filter((p) => !skip.has(p.id)); }
+    }
+    const n = await restoreProjects(list);
+    toast(`Restored ${n} project${n === 1 ? '' : 's'}`);
+    renderProjects();
+  } catch (err) { toast(err.message, true, 5000); }
 });
 
 // install
@@ -329,21 +498,61 @@ $('#projectGrid').addEventListener('click', async (e) => {
   else if (e.target.closest('[data-open]')) openProject(p);
 });
 
-async function projectPages(p, copies) {
+// `on`: the label loaded in the printer, for a slip that follows a label. On cut labels everything has to be that size or
+// the next label starts in the wrong place, so a slip made for another size is fitted to it. A continuous roll has no
+// cuts, so there a slip keeps its own length.
+async function projectPages(p, copies, on = null) {
+  const own = sizeById(p.sizeId, settings.customSizes);
+  if (on && p.type === 'design' && settings.gapType !== 'continuous' && (on.w !== own.w || on.h !== own.h)) {
+    return { size: on, pages: await designPages(fitDesign(p.design, labelDots(on), on.id), copies ?? 1) };
+  }
   const size = sizeById(p.sizeId, settings.customSizes);
   if (p.type === 'crop') return { size, pages: (p.pages || []).map((mono) => ({ mono, copies: copies ?? p.opts?.copies ?? 1 })) };
   return { size, pages: await designPages(p.design, copies ?? p.copies ?? 1) };
 }
 
+// The pages with the chosen slip after each label. null: the slip needs its code and the question was closed.
+async function withSlips(pages, slipId, size) {
+  const slip = slipId ? await projects.get(slipId) : null;
+  if (!slip) return pages;
+  if (!(await codeReady(slip))) return null;
+  const s = await projectPages(slip, 1, size);
+  return pages.flatMap((pg) => [pg, ...s.pages.map((x) => ({ ...x, size: s.size }))]);
+}
+
+// The packing slip asks for its discount code once. False if the question was closed without an answer.
+async function codeReady(p) {
+  if (p.type !== 'design' || !needsCode(p.design)) return true;
+  return askCode(p);
+}
+function askCode(p) {
+  return new Promise((resolve) => {
+    const now = p.design.elements.find((el) => el.role === 'code')?.text.replace(/^code:\s*/i, '') || '';
+    $('#codeInput').value = now;
+    const shut = () => { end(); resolve(false); };
+    const end = () => { $('#codeModal').removeEventListener('closed', shut); closeModal('#codeModal'); };
+    const done = async (code) => {
+      end();
+      p.design = setSlipCode(p.design, code, $('#codeOffer').value.trim() || '10% off your next order');
+      p.thumb = await thumbFromMono((await designPages(p.design, 1, 0, 1))[0].mono);
+      await projects.put(p);
+      renderProjects();
+      resolve(true);
+    };
+    $('#codeModal').addEventListener('closed', shut);
+    $('#codeUse').onclick = () => { const c = $('#codeInput').value.trim().toUpperCase(); if (c) done(c); else toast('Type your code, or tap “Leave it off”', true); };
+    $('#codeNone').onclick = () => done('');
+    openModal('#codeModal');
+    $('#codeInput').focus();
+  });
+}
+
 async function quickPrint(p) {
   try {
+    if (!(await codeReady(p))) return;
     const { size, pages } = await projectPages(p);
-    const out = [];
-    let slip = null;
-    if (p.slipId) slip = await projects.get(p.slipId);
-    const slipPages = slip ? (await projectPages(slip, 1)).pages : [];
-    for (const pg of pages) { out.push(pg); out.push(...slipPages); }
-    await sendPages(out, size);
+    const out = await withSlips(pages, p.slipId, size);
+    if (out) await sendPages(out, size, { title: p.name });
   } catch (e) { toast(e.message || String(e), true); }
 }
 
@@ -357,6 +566,7 @@ function projectMenu(p) {
   const items = [
     ['open', p.type === 'design' ? 'Edit design' : 'Open & adjust'],
     ['preview', 'Preview & print'],
+    ...(p.id === settings.slipProjectId ? [['code', 'Change discount code']] : []),
     ['rename', 'Rename'],
     ['dup', 'Duplicate'],
     ['pin', p.pinned ? 'Unpin' : 'Pin to top'],
@@ -369,15 +579,17 @@ function projectMenu(p) {
     closeModal('#menuModal');
     if (k === 'open') openProject(p);
     if (k === 'preview') { if (p.type === 'design') openJobFromDesign(p.design, p.name, p); else openJobFromProject(p); }
+    if (k === 'code') await askCode(p);
     if (k === 'rename') { const n = prompt('Project name', p.name); if (n && n.trim()) { p.name = n.trim(); await projects.put(p); renderProjects(); } }
     if (k === 'dup') { const c = { ...p, id: uid(), name: `${p.name} copy`, pinned: false }; if (c.design) c.design = structuredClone(c.design); await projects.put(c); renderProjects(); }
     if (k === 'pin') { p.pinned = !p.pinned; await projects.put(p); renderProjects(); }
-    if (k === 'del') { if (confirm(`Delete “${p.name}”? This can’t be undone.`)) { await projects.remove(p.id); if (settings.slipProjectId === p.id) { settings.slipProjectId = ''; persist(); } renderProjects(); } }
+    if (k === 'del') { if (confirm(`Delete “${p.name}”? This can’t be undone.`)) { await projects.remove(p.id); await drafts.remove(p.id).catch(() => {}); renderDrafts(); if (settings.slipProjectId === p.id) { settings.slipProjectId = ''; persist(); } renderProjects(); } }
   };
   openModal('#menuModal');
 }
 
 async function noteSaved() {
+  keepStorage();
   settings.savesSinceBackup = (settings.savesSinceBackup || 0) + 1;
   persist();
   if (settings.savesSinceBackup >= 5) $('#backupBanner').hidden = false;
@@ -388,34 +600,98 @@ function defaultJobOpts() {
   return { sizeId: settings.sizeId, crop: 'auto', manual: null, areaIndex: 0, rotate: 'auto', fit: 'fit', marginMm: 2, look: 'sharp', level: 160, copies: 1, pages: 'all', slipId: '' };
 }
 
-async function openJobFromFile(file) {
+// The files in the job, in order. Each keeps its own crop and turn, because an eBay page and a Vinted page need
+// different ones; size, margin and look are shared, because only one sort of label is loaded.
+const OWN = ['crop', 'manual', 'areaIndex', 'rotate'];
+const pick = (o, keys) => Object.fromEntries(keys.map((k) => [k, o[k]]));
+let opening = false;
+
+async function makeEntry(file) {
+  const src = await openSource(file);
+  const own = pick(defaultJobOpts(), OWN);
+  // A PDF already made at label size (like the 4 x 6 labels and packing slips from allsortsbyben.co.uk) prints each
+  // page whole, with nothing cut away; only big pages (A4 and the like) are cropped to the label.
+  const ps = src.pageSize;
+  if (ps && Math.max(ps.w, ps.h) <= 7 * 72 && Math.min(ps.w, ps.h) <= 5 * 72) own.crop = 'none';
+  return { id: uid(), name: (file.name || 'Label').replace(/\.[a-z0-9]+$/i, ''), file, src, own, preset: '' };
+}
+async function openEntries(files) {
+  const out = [], bad = [];
+  for (const f of files) {
+    if (files.length > 1) $('#jobBusy').textContent = `Opening ${out.length + bad.length + 1} of ${files.length}…`;
+    try { const e = await makeEntry(f); if (files.length > 1) e.src.free(); out.push(e); } catch (err) { bad.push([f.name || 'a file', err.message]); }
+  }
+  $('#jobBusy').textContent = 'Working…';
+  if (bad.length) toast(out.length ? `Couldn’t open ${bad.map((b) => b[0]).join(', ')}. The other ${out.length} ${out.length === 1 ? 'is' : 'are'} ready.` : `Couldn’t open that file: ${bad[0][1]}`, true, 6000);
+  return out;
+}
+
+async function openJobFromFiles(list) {
+  const files = [...list].filter(Boolean);
+  if (!files.length) return;
   const busy = $('#jobBusy');
+  opening = true;
   try {
     go('job');
     busy.hidden = false;
-    const source = await openSource(file);
-    job = { kind: 'crop', title: (file.name || 'Label').replace(/\.[a-z0-9]+$/i, ''), file, source, page: 0, opts: defaultJobOpts(), cache: new Map(), areas: new Map(), project: null };
-    // A PDF already made at label size (like the 4 x 6 labels and packing slips from allsortsbyben.co.uk) prints each
-    // page whole, with nothing cut away; only big pages (A4 and the like) are cropped to the label.
-    const ps = source.pageSize;
-    if (ps && Math.max(ps.w, ps.h) <= 7 * 72 && Math.min(ps.w, ps.h) <= 5 * 72) { job.opts.crop = 'none'; job.opts.pages = 'all'; }
+    const entries = await openEntries(files);
+    if (!entries.length) { back(); return; }
+    job = { kind: 'crop', title: '', entries, page: 0, opts: defaultJobOpts(), cache: new Map(), areas: new Map(), project: null };
+    nameJob();
     await setupJobUi();
   } catch (e) {
-    toast(`Couldn’t open that file: ${e.message}`, true, 5000);
+    toast(`Couldn’t open that: ${e.message}`, true, 5000);
     back();
-  } finally { busy.hidden = true; }
+  } finally { busy.hidden = true; opening = false; }
 }
+function nameJob() {
+  if (!job.project) job.title = job.entries.length > 1 ? `${job.entries.length} files` : job.entries[0].name;
+  $('#jobTitle').textContent = job.title;
+}
+// Which file a page number falls in.
+function entryAt(i) {
+  for (const e of job?.entries || []) { if (i < e.src.count) return { e, local: i }; i -= e.src.count; }
+  return null;
+}
+const optsAt = (i) => ({ ...job.opts, ...entryAt(i)?.e.own });
+function setOwn(o) { const at = entryAt(job.page); if (at) Object.assign(at.e.own, o); }
+
+function renderFiles() {
+  const many = (job.entries?.length || 0) > 1;
+  $('#filesField').hidden = !job.entries || !!job.project;
+  $('#ownHint').hidden = !many;
+  const cur = entryAt(job.page)?.e;
+  $('#filesList').hidden = !many;
+  $('#filesList').innerHTML = many ? job.entries.map((e, i) => `<span class="${e === cur ? 'on' : ''}"><button data-go="${i}">${esc(e.name)}${e.src.count > 1 ? ` (${e.src.count})` : ''}</button><button data-drop="${i}" aria-label="Take out ${esc(e.name)}">✕</button></span>`).join('') : '';
+}
+$('#filesList').addEventListener('click', (ev) => {
+  const g = ev.target.closest('[data-go]'), d = ev.target.closest('[data-drop]');
+  if (g) { job.page = job.entries.slice(0, +g.dataset.go).reduce((n, e) => n + e.src.count, 0); showPage(); }
+  if (d) { const [gone] = job.entries.splice(+d.dataset.drop, 1); gone.src.free(); nameJob(); showPage(); }
+});
+$('#addFiles').addEventListener('click', () => { addingTo = job; pickFiles(); });
 
 async function openJobFromProject(p) {
   go('job');
   const busy = $('#jobBusy');
   busy.hidden = false;
   try {
-    let source = null;
-    if (p.source instanceof Blob) source = await openSource(new File([p.source], p.sourceName || 'label', { type: p.source.type }));
-    job = { kind: 'crop', title: p.name, file: p.source, source, page: 0, opts: { ...defaultJobOpts(), ...p.opts, slipId: p.slipId || '' }, cache: new Map(), areas: new Map(), project: p, savedPages: source ? null : p.pages };
+    const opts = { ...defaultJobOpts(), ...p.opts, slipId: p.slipId || '' };
+    let entries = null;
+    if (p.source instanceof Blob) {
+      const file = new File([p.source], p.sourceName || 'label', { type: p.source.type });
+      entries = [{ id: uid(), name: p.name, file, src: await openSource(file), own: pick(opts, OWN), preset: '' }];
+    }
+    job = { kind: 'crop', title: p.name, entries, page: 0, opts, cache: new Map(), areas: new Map(), project: p, savedPages: entries ? null : p.pages };
     await setupJobUi();
   } catch (e) { toast(e.message, true); back(); } finally { busy.hidden = true; }
+}
+
+// Look at a recent print before printing it again, or print just one label of it. The labels are already made.
+function openJobFromRecent(r) {
+  go('job');
+  job = { kind: 'crop', title: r.title, page: 0, opts: { ...defaultJobOpts(), sizeId: r.size.id }, cache: new Map(), areas: new Map(), project: null, fixedSize: r.size, savedPages: r.items.map((i) => i.mono), savedItems: r.items };
+  setupJobUi();
 }
 
 function openJobFromDesign(design, title, project) {
@@ -433,65 +709,115 @@ async function fillSlipSelect(selected) {
 function jobPageCount() {
   if (!job) return 0;
   if (job.kind === 'design') return designRowCount(job.design, job.opts.copies);
-  if (job.source) return job.source.count;
+  if (job.entries) return job.entries.reduce((n, e) => n + e.src.count, 0);
   return job.savedPages?.length || 1;
 }
+
+const jobSize = () => job.fixedSize || sizeById(job.kind === 'design' ? job.design.sizeId : job.opts.sizeId, settings.customSizes);
 
 async function setupJobUi() {
   const o = job.opts;
   $('#jobTitle').textContent = job.title;
   fillSizeSelect($('#jobSize'), o.sizeId);
-  const isCrop = job.kind === 'crop' && !!job.source;
-  for (const id of ['#cropField', '#rotField', '#fitField', '#marginField']) $(id).hidden = !isCrop;
-  $('#jobSize').closest('.field').hidden = job.kind === 'design';
+  const isCrop = job.kind === 'crop' && !!job.entries;
+  for (const id of ['#presetField', '#cropField', '#rotField', '#fitField', '#marginField']) $(id).hidden = !isCrop;
+  $('#jobSize').closest('.field').hidden = job.kind === 'design' || !!job.fixedSize;
   $('#lookSeg').closest('.field').hidden = job.kind === 'design' || !isCrop;
   $('#levelField').hidden = job.kind === 'design' || !isCrop || o.look === 'photo';
-  setSeg($('#cropSeg'), o.crop); setSeg($('#rotSeg'), o.rotate); setSeg($('#fitSeg'), o.fit); setSeg($('#lookSeg'), o.look);
+  setSeg($('#fitSeg'), o.fit); setSeg($('#lookSeg'), o.look);
   $('#jobMargin').value = o.marginMm; $('#marginOut').textContent = `${o.marginMm} mm`;
   $('#jobLevel').value = o.level; $('#levelOut').textContent = o.level;
   $('#jobCopies').value = o.copies;
   $('#jobPages').value = o.pages;
+  // A recent print already has its slips in it.
+  $('#jobSlip').closest('.field').hidden = !!job.fixedSize;
+  await fillSlipSelect(o.slipId);
+  await showPage();
+}
+
+// Everything on screen that follows the page being looked at.
+function showPage() {
+  updatePager();
+  renderFiles();
+  syncOwn();
+  return renderJobPage();
+}
+function syncOwn() {
+  const o = optsAt(job.page);
+  setSeg($('#cropSeg'), o.crop); setSeg($('#rotSeg'), o.rotate);
   $('#nextArea').hidden = o.crop !== 'auto';
   $('#editCrop').hidden = o.crop === 'none';
-  await fillSlipSelect(o.slipId);
-  updatePager();
-  await renderJobPage();
+  const place = entryAt(job.page)?.e.preset || '';
+  setSeg($('#presetSeg'), place);
+  $('#presetHint').textContent = place ? `These settings are remembered for ${PLACES[place]} when you print.` : 'Pick one to bring back the settings you last used for it.';
+}
+
+// ---------- remembered settings for each place ----------
+const PLACES = { ebay: 'eBay', vinted: 'Vinted', royalmail: 'Royal Mail', evri: 'Evri' };
+const SHARED = ['sizeId', 'fit', 'marginMm', 'look', 'level', 'slipId'];
+$('#presetSeg').addEventListener('click', async (ev) => {
+  const v = ev.target.closest('button')?.dataset.v;
+  const at = entryAt(job.page);
+  if (!v || !at) return;
+  if (at.e.preset === v) { at.e.preset = ''; syncOwn(); return; }
+  at.e.preset = v;
+  const saved = settings.presets[v];
+  if (saved) {
+    Object.assign(at.e.own, pick({ ...pick(defaultJobOpts(), OWN), ...saved }, OWN));
+    // With several files open the size, margin and slip belong to all of them, so one file's place doesn't change them.
+    if (job.entries.length === 1) {
+      for (const k of SHARED) if (k in saved) job.opts[k] = saved[k];
+      if (!allSizes().some((s) => s.id === job.opts.sizeId)) job.opts.sizeId = settings.sizeId;
+    }
+  }
+  await setupJobUi();
+});
+function rememberPlaces() {
+  let any = false;
+  for (const e of job.entries || []) {
+    if (!e.preset) continue;
+    settings.presets = { ...settings.presets, [e.preset]: { ...settings.presets[e.preset], ...structuredClone(e.own), ...(job.entries.length === 1 ? pick(job.opts, SHARED) : {}) } };
+    any = true;
+  }
+  if (any) persist();
 }
 
 function updatePager() {
   const n = jobPageCount();
   $('#pager').hidden = n <= 1;
   $('#pagesField').hidden = n <= 1 || job.kind === 'design';
-  job.page = Math.min(job.page, n - 1);
+  job.page = Math.max(0, Math.min(job.page, n - 1));
   $('#pgText').textContent = `${job.page + 1} / ${n}`;
 }
-$('#pgPrev').addEventListener('click', () => { if (job.page > 0) { job.page--; updatePager(); renderJobPage(); } });
-$('#pgNext').addEventListener('click', () => { if (job.page < jobPageCount() - 1) { job.page++; updatePager(); renderJobPage(); } });
+$('#pgPrev').addEventListener('click', () => { if (job.page > 0) { job.page--; showPage(); } });
+$('#pgNext').addEventListener('click', () => { if (job.page < jobPageCount() - 1) { job.page++; showPage(); } });
 
-function jobKey() {
-  const o = job.opts;
+function jobKey(o) {
   return JSON.stringify([o.sizeId, o.crop, o.manual, o.areaIndex, o.rotate, o.fit, o.marginMm, o.look, o.level]);
 }
 
 async function cropPageMono(i) {
-  const key = `${i}|${jobKey()}`;
+  const { e: entry, local } = entryAt(i);
+  const o = optsAt(i);
+  const key = `${entry.id}|${local}|${jobKey(o)}`;
   if (job.cache.has(key)) return job.cache.get(key);
-  const o = job.opts;
+  // Page pictures are big: only the file being worked on keeps its own.
+  for (const x of job.entries) if (x !== entry) x.src.free();
   const size = sizeById(o.sizeId, settings.customSizes);
   const dots = labelDots(size);
-  const src = await job.source.page(i);
+  const src = await entry.src.page(local);
   let crop = { x: 0, y: 0, w: src.width, h: src.height };
   if (o.crop === 'auto') {
     const aspect = dots.h / dots.w;
-    const aKey = `${i}|${aspect.toFixed(3)}`;
+    const aKey = `${entry.id}|${local}|${aspect.toFixed(3)}`;
     if (!job.areas.has(aKey)) job.areas.set(aKey, findCropAreas(src, aspect));
     const areas = job.areas.get(aKey);
     crop = areas[o.areaIndex % areas.length];
   } else if (o.crop === 'manual' && o.manual) {
     crop = { x: o.manual.x * src.width, y: o.manual.y * src.height, w: o.manual.w * src.width, h: o.manual.h * src.height };
   }
-  const comp = composeLabel(src, crop, dots, { rotate: o.rotate, fit: o.fit, marginDots: mmToDots(o.marginMm) });
-  const mono = toMono(comp, o.look, o.level);
+  const place = { rotate: o.rotate, fit: o.fit, marginDots: mmToDots(o.marginMm) };
+  const mono = toMono(composeLabel(src, crop, dots, place), o.look, o.level, true);
   if (job.cache.size > 12) job.cache.delete(job.cache.keys().next().value);
   job.cache.set(key, mono);
   return mono;
@@ -506,7 +832,7 @@ async function renderJobPage() {
     if (job.kind === 'design') {
       const pages = await designPages(job.design, job.opts.copies, job.page, 1);
       mono = pages[0]?.mono;
-    } else if (job.source) mono = await cropPageMono(job.page);
+    } else if (job.entries) mono = await cropPageMono(job.page);
     else mono = job.savedPages?.[job.page];
   } catch (e) { toast(e.message, true); return; }
   if (seq !== renderSeq || !mono) return;
@@ -515,19 +841,19 @@ async function renderJobPage() {
   cv.getContext('2d').drawImage(pc, 0, 0);
 }
 
-function jobChanged() { $('#nextArea').hidden = job.opts.crop !== 'auto'; $('#editCrop').hidden = job.opts.crop === 'none'; renderJobPage(); }
-$('#jobSize').addEventListener('change', (e) => { job.opts.sizeId = e.target.value; job.opts.areaIndex = 0; jobChanged(); });
+function jobChanged() { syncOwn(); renderJobPage(); }
+$('#jobSize').addEventListener('change', (e) => { job.opts.sizeId = e.target.value; for (const x of job.entries || []) x.own.areaIndex = 0; jobChanged(); });
 onSeg($('#cropSeg'), (v) => {
-  job.opts.crop = v;
-  if (v === 'manual' && !job.opts.manual) { openCropEditor(); return; }
+  if (v === 'manual' && !optsAt(job.page).manual) { openCropEditor(); return; }
+  setOwn({ crop: v });
   jobChanged();
 });
-onSeg($('#rotSeg'), (v) => { job.opts.rotate = v === 'auto' ? 'auto' : Number(v); jobChanged(); });
+onSeg($('#rotSeg'), (v) => { setOwn({ rotate: v === 'auto' ? 'auto' : Number(v) }); jobChanged(); });
 onSeg($('#fitSeg'), (v) => { job.opts.fit = v; jobChanged(); });
 onSeg($('#lookSeg'), (v) => { job.opts.look = v; $('#levelField').hidden = v === 'photo'; jobChanged(); });
 $('#jobMargin').addEventListener('input', (e) => { job.opts.marginMm = Number(e.target.value); $('#marginOut').textContent = `${job.opts.marginMm} mm`; jobChanged(); });
 $('#jobLevel').addEventListener('input', (e) => { job.opts.level = Number(e.target.value); $('#levelOut').textContent = job.opts.level; jobChanged(); });
-$('#nextArea').addEventListener('click', () => { job.opts.areaIndex++; jobChanged(); });
+$('#nextArea').addEventListener('click', () => { setOwn({ areaIndex: optsAt(job.page).areaIndex + 1 }); jobChanged(); });
 $('#editCrop').addEventListener('click', () => openCropEditor());
 function setCopies(n) {
   job.opts.copies = Math.max(1, Math.min(999, Math.round(Number(n) || 1)));
@@ -551,8 +877,9 @@ async function allJobPages() {
   try {
     for (const i of idx) {
       busy.textContent = n > 1 ? `Preparing label ${out.length + 1} of ${idx.length}…` : 'Preparing…';
-      const mono = job.source ? await cropPageMono(i) : job.savedPages[i];
-      out.push({ mono, copies: o.copies });
+      const mono = job.entries ? await cropPageMono(i) : job.savedPages[i];
+      const was = job.savedItems?.[i]; // a recent print: its own copies, and the slip's own size
+      out.push({ mono, copies: o.copies * (was?.copies || 1), ...(was?.size ? { size: was.size } : {}) });
     }
   } finally { busy.hidden = true; busy.textContent = 'Working…'; }
   return out;
@@ -560,18 +887,11 @@ async function allJobPages() {
 
 $('#jobPrint').addEventListener('click', async () => {
   try {
-    const pages = await allJobPages();
-    const size = sizeById(job.kind === 'design' ? job.design.sizeId : job.opts.sizeId, settings.customSizes);
-    let out = pages;
-    if (job.opts.slipId) {
-      const slip = await projects.get(job.opts.slipId);
-      if (slip) {
-        const sp = (await projectPages(slip, 1)).pages;
-        out = [];
-        for (const p of pages) { out.push(p); out.push(...sp); }
-      }
-    }
-    await sendPages(out, size);
+    const size = jobSize();
+    const out = await withSlips(await allJobPages(), job.opts.slipId, size);
+    if (!out) return;
+    rememberPlaces();
+    await sendPages(out, size, { title: job.title, keep: !job.fixedSize });
   } catch (e) { toast(e.message || String(e), true); }
 });
 
@@ -582,6 +902,7 @@ $('#jobSave').addEventListener('click', async () => {
       p.design = job.design; p.sizeId = job.design.sizeId; p.copies = job.opts.copies; p.slipId = job.opts.slipId;
       p.thumb = await thumbFromMono((await designPages(job.design, 1, 0, 1))[0].mono);
       await projects.put(p); job.project = p;
+      if (job.fromEditor) await designSaved(p);
       toast('Saved'); noteSaved();
       return;
     }
@@ -590,10 +911,12 @@ $('#jobSave').addEventListener('click', async () => {
     const pages = (await allJobPages()).map((p) => p.mono);
     const p = job.project || { id: uid(), type: 'crop', created: Date.now() };
     Object.assign(p, {
-      name: name.trim(), sizeId: job.opts.sizeId, opts: { ...job.opts, pages: 'all' }, slipId: job.opts.slipId, pages,
+      name: name.trim(), sizeId: jobSize().id, opts: { ...job.opts, ...job.entries?.[0].own, pages: 'all' }, slipId: job.opts.slipId, pages,
       thumb: await thumbFromMono(pages[0]),
     });
-    if (job.file instanceof Blob && job.file.size < 25e6) { p.source = job.file; p.sourceName = job.file.name || p.sourceName; }
+    const only = job.entries?.length === 1 ? job.entries[0].file : null;
+    if (only && only.size < 25e6) { p.source = only; p.sourceName = only.name || p.sourceName; }
+    else if (job.entries) { delete p.source; delete p.sourceName; } // several files: the finished labels are what's kept
     await projects.put(p); job.project = p; job.title = p.name; $('#jobTitle').textContent = p.name;
     toast('Saved to your projects'); noteSaved();
   } catch (e) { toast(`Couldn’t save: ${e.message}`, true); }
@@ -602,17 +925,19 @@ $('#jobSave').addEventListener('click', async () => {
 // ---------- crop editor ----------
 let cropState = null;
 async function openCropEditor() {
-  if (!job?.source) return;
-  const src = await job.source.page(job.page);
+  const at = entryAt(job.page);
+  if (!at) return;
+  const src = await at.e.src.page(at.local);
+  const o = optsAt(job.page);
   const cv = $('#cropCanvas');
   const k = Math.min(1, 1000 / Math.max(src.width, src.height));
   cv.width = Math.round(src.width * k); cv.height = Math.round(src.height * k);
-  let rect = job.opts.manual;
+  let rect = o.manual;
   if (!rect) {
     // start from the auto-detected area
     const dots = labelDots(sizeById(job.opts.sizeId, settings.customSizes));
     const areas = findCropAreas(src, dots.h / dots.w);
-    const a = areas[job.opts.areaIndex % areas.length];
+    const a = areas[o.areaIndex % areas.length];
     rect = { x: a.x / src.width, y: a.y / src.height, w: a.w / src.width, h: a.h / src.height };
   }
   cropState = { src, rect: { ...rect }, drag: null };
@@ -665,9 +990,7 @@ $('#cropCanvas').addEventListener('pointermove', (e) => {
 $('#cropCanvas').addEventListener('pointerup', () => { if (cropState) cropState.drag = null; });
 $('#cropReset').addEventListener('click', () => { cropState.rect = { x: 0, y: 0, w: 1, h: 1 }; drawCrop(); });
 $('#cropDone').addEventListener('click', () => {
-  job.opts.manual = { ...cropState.rect };
-  job.opts.crop = 'manual';
-  setSeg($('#cropSeg'), 'manual');
+  setOwn({ manual: { ...cropState.rect }, crop: 'manual' });
   closeModal('#cropModal');
   jobChanged();
 });
@@ -684,6 +1007,7 @@ function designRowCount(design, copies) {
 // Returns pages for a design. With data rows: one page per row (each printed `copies` times).
 // With a {{n}} serial and no rows: `copies` pages numbered from serialStart.
 async function designPages(design, copies = 1, from = 0, count = Infinity) {
+  design = withoutPlaceholder(design);
   const rows = design.data?.rows || [];
   const start = Number(design.data?.serialStart) || 1;
   const out = [];
@@ -706,32 +1030,75 @@ function blankDesign(sizeId) {
   return { sizeId: size.id, w: d.w, h: d.h, elements: [], data: null };
 }
 
-function openDesigner(project) {
+async function openDesigner(project, draft = null) {
+  // Changes left unsaved last time come back with the label.
+  if (!draft && project) draft = await drafts.get(project.id).catch(() => null);
   go('design');
   editing = project
     ? { id: project.id, name: project.name, design: structuredClone(project.design), project }
     : { id: null, name: 'New label', design: blankDesign(settings.sizeId), project: null };
-  if (!editor) editor = new Editor($('#dCanvas'), (why) => { if (why === 'select') renderProps(); });
+  editing.key = draft?.id || project?.id || `new-${uid()}`;
+  editing.clean = editing.kept = snapshot();
+  if (draft) {
+    editing.design = structuredClone(draft.design); editing.name = draft.name;
+    editing.kept = snapshot();
+    if (project) toast('Brought back your unsaved changes');
+  }
+  if (!editor) editor = new Editor($('#dCanvas'), (why) => { if (why === 'select') renderProps(); if (why === 'draw') draftSoon(); });
   $('#dName').value = editing.name;
   fillSizeSelect($('#dSize'), editing.design.sizeId);
   editor.load(editing.design);
   renderProps();
 }
 
-$('#dName').addEventListener('input', (e) => { if (editing) editing.name = e.target.value; });
-$('#dSize').addEventListener('change', (e) => {
-  const d = editing.design;
-  const size = sizeById(e.target.value, settings.customSizes);
-  const nd = labelDots(size);
-  const kx = nd.w / d.w, ky = nd.h / d.h;
-  const k = Math.min(kx, ky);
-  for (const el of d.elements) {
-    el.x = Math.round(el.x * kx); el.y = Math.round(el.y * ky);
-    el.w = Math.round(el.w * k); el.h = Math.round(el.h * k);
-    if (el.size) el.size = Math.round(el.size * k);
+// ---------- unsaved designs ----------
+// What's on the designer is kept as you go, so Back, an update or Chrome closing can't lose it. It stays apart from the
+// saved project until Save is pressed.
+let draftTimer = 0;
+const snapshot = () => JSON.stringify([editing.name, editing.design]);
+function draftSoon() { clearTimeout(draftTimer); draftTimer = setTimeout(saveDraft, 600); }
+async function saveDraft() {
+  clearTimeout(draftTimer);
+  const ed = editing;
+  if (!ed) return;
+  const now = snapshot();
+  if (now === ed.kept) return;
+  ed.kept = now;
+  try {
+    if (now === ed.clean) await drafts.remove(ed.key);
+    else await drafts.put({ id: ed.key, projectId: ed.project?.id || '', name: ed.name, design: structuredClone(ed.design), at: Date.now() });
+  } catch (e) { ed.kept = ''; console.warn('draft not kept', e); }
+  if (!$('#view-home').hidden) renderDrafts();
+}
+async function designSaved(p) {
+  if (!editing) return;
+  clearTimeout(draftTimer);
+  await drafts.remove(editing.key).catch(() => {});
+  editing.project = p; editing.id = p.id; editing.key = p.id;
+  editing.clean = editing.kept = snapshot();
+}
+async function renderDrafts() {
+  const list = await drafts.all().catch(() => []);
+  $('#draftBox').innerHTML = list.map((d) => `<div class="install-banner" data-id="${esc(d.id)}"><span>Not saved yet: <b>${esc(d.name || 'New label')}</b></span><span class="row-btns"><button class="btn small primary" data-carry>Carry on</button><button class="btn small ghost" data-bin>Throw away</button></span></div>`).join('');
+}
+$('#draftBox').addEventListener('click', async (e) => {
+  const d = await drafts.get(e.target.closest('[data-id]')?.dataset.id || '').catch(() => null);
+  if (!d) return;
+  if (e.target.closest('[data-carry]')) openDesigner((d.projectId && await projects.get(d.projectId)) || null, d);
+  if (e.target.closest('[data-bin]') && await choose('Throw this away?', d.projectId ? `Your unsaved changes to “${d.name}” will go. The saved label stays as it was.` : `“${d.name}” hasn’t been saved, so it will be gone for good.`, [['yes', 'Throw away'], ['', 'Keep it']])) {
+    if (editing?.key === d.id) { clearTimeout(draftTimer); editing = null; }
+    await drafts.remove(d.id);
+    renderDrafts();
   }
-  d.w = nd.w; d.h = nd.h; d.sizeId = size.id;
-  editor.draw();
+});
+document.addEventListener('visibilitychange', () => { if (document.hidden) saveDraft(); else reloadIfIdle(); });
+window.addEventListener('pagehide', saveDraft);
+
+$('#dName').addEventListener('input', (e) => { if (editing) { editing.name = e.target.value; draftSoon(); } });
+$('#dSize').addEventListener('change', (e) => {
+  const size = sizeById(e.target.value, settings.customSizes);
+  Object.assign(editing.design, resizeDesign(editing.design, labelDots(size), size.id));
+  editor.select(editor.selected);
 });
 
 $('#dTools').addEventListener('click', (e) => {
@@ -904,7 +1271,7 @@ async function saveDesign() {
   p.sizeId = p.design.sizeId;
   p.thumb = await thumbFromMono((await designPages(p.design, 1, 0, 1))[0].mono);
   await projects.put(p);
-  editing.project = p; editing.id = p.id;
+  await designSaved(p);
   return p;
 }
 $('#dSave').addEventListener('click', async () => {
@@ -912,18 +1279,37 @@ $('#dSave').addEventListener('click', async () => {
 });
 $('#dPrint').addEventListener('click', () => {
   editor.select(null);
+  saveDraft();
   openJobFromDesign(structuredClone(editing.design), editing.name, editing.project);
+  job.fromEditor = true;
 });
 
 // ---------- home actions ----------
-$('#actLabel').addEventListener('click', () => $('#fileInput').click());
-$('#fileInput').addEventListener('change', (e) => {
-  const f = e.target.files[0]; e.target.value = '';
-  if (f) openJobFromFile(f);
+let picking = false; // the phone's file picker is open, so don't reload underneath it
+let addingTo = null; // a job that's getting more files
+function pickFiles() { picking = true; $('#fileInput').click(); }
+$('#actLabel').addEventListener('click', () => { addingTo = null; pickFiles(); });
+$('#fileInput').addEventListener('cancel', () => { picking = false; });
+$('#fileInput').addEventListener('change', async (e) => {
+  const files = [...e.target.files]; e.target.value = '';
+  picking = false;
+  if (!files.length) return;
+  if (!addingTo || addingTo !== job) { openJobFromFiles(files); return; }
+  const busy = $('#jobBusy');
+  busy.hidden = false;
+  try {
+    const more = await openEntries(files);
+    const at = jobPageCount();
+    job.entries.push(...more);
+    if (more.length) job.page = at;
+    nameJob();
+    await showPage();
+  } finally { busy.hidden = true; }
 });
 $('#actDesign').addEventListener('click', () => openDesigner(null));
 $('#actSlip').addEventListener('click', async () => {
   const p = await ensureSlipProject();
+  if (!(await codeReady(p))) return;
   openJobFromDesign(structuredClone(p.design), p.name, p);
 });
 
@@ -931,7 +1317,7 @@ async function ensureSlipProject() {
   let p = settings.slipProjectId ? await projects.get(settings.slipProjectId) : null;
   if (p) return p;
   const size = sizeById('4x6');
-  const design = packingSlipDesign(labelDots(size), size.id);
+  const design = { ...packingSlipDesign(labelDots(size), size.id), askCode: true };
   p = { id: uid(), type: 'design', name: 'Packing slip', pinned: true, design, sizeId: size.id, copies: 1, created: Date.now() };
   p.thumb = await thumbFromMono((await designPages(design, 1, 0, 1))[0].mono);
   await projects.put(p);
@@ -954,8 +1340,7 @@ async function ensureReviewProject() {
 window.addEventListener('dragover', (e) => e.preventDefault());
 window.addEventListener('drop', (e) => {
   e.preventDefault();
-  const f = e.dataTransfer?.files?.[0];
-  if (f && (/pdf|image/.test(f.type))) openJobFromFile(f);
+  openJobFromFiles([...(e.dataTransfer?.files || [])].filter((f) => /pdf|image/.test(f.type)));
 });
 
 // ---------- files from the shop ----------
@@ -974,10 +1359,27 @@ async function openFromLink(raw) {
     }
     const blob = await res.blob();
     const name = /filename="([^"]+)"/.exec(res.headers.get('content-disposition') || '')?.[1] || 'labels.pdf';
-    await openJobFromFile(new File([blob], name, { type: blob.type || 'application/pdf' }));
+    await openJobFromFiles([new File([blob], name, { type: blob.type || 'application/pdf' })]);
   } catch (e) {
     toast(`Couldn’t open the labels: ${e.message}`, true, 6000);
   }
+}
+
+// ---------- updates ----------
+// A new version waits until nothing is open: back on the home screen, not printing, no question up, no file being picked.
+let updateReady = false;
+let started = false;
+function reloadIfIdle() {
+  if (!updateReady || !started || printing || run || opening || picking || document.hidden) return;
+  if ($('#view-home').hidden || $$('.modal').some((m) => !m.hidden)) return;
+  updateReady = false;
+  location.reload();
+}
+for (const m of $$('.modal')) m.addEventListener('closed', () => setTimeout(reloadIfIdle, 300));
+
+async function showStorage() {
+  const ok = await navigator.storage?.persisted?.().catch(() => null);
+  $('#storeState').textContent = ok ? 'Chrome has agreed to keep your saved labels, even if the phone runs short of space.' : 'Chrome could clear saved labels if the phone runs very short of space. Installing the app to your home screen helps, and so does a backup.';
 }
 
 // ---------- start ----------
@@ -993,6 +1395,9 @@ async function start() {
   try { await ensureSlipProject(); } catch (e) { console.warn(e); }
   try { await ensureReviewProject(); } catch (e) { console.warn(e); }
   renderProjects();
+  renderDrafts();
+  renderRecent();
+  keepStorage();
   updatePrinterUi();
   printer.restore(settings.transport).catch(() => {});
 
@@ -1001,13 +1406,14 @@ async function start() {
     history.replaceState({ view: 'home' }, '', location.pathname);
     try {
       const cache = await caches.open('asbb-share');
-      const res = await cache.match('shared-file');
-      if (res) {
+      const files = [];
+      for (const key of await cache.keys()) {
+        const res = await cache.match(key);
+        await cache.delete(key);
         const blob = await res.blob();
-        const name = decodeURIComponent(res.headers.get('x-file-name') || 'shared');
-        await cache.delete('shared-file');
-        openJobFromFile(new File([blob], name, { type: blob.type }));
+        files.push(new File([blob], decodeURIComponent(res.headers.get('x-file-name') || 'shared'), { type: blob.type }));
       }
+      await openJobFromFiles(files);
     } catch (e) { toast('Couldn’t open the shared file', true); }
   }
   // A labels file from allsortsbyben.co.uk (the "Open in ASBB Print" buttons in its Telegram bot and admin page)
@@ -1023,12 +1429,12 @@ async function start() {
   if (act === 'review') { const p = settings.reviewProjectId && await projects.get(settings.reviewProjectId); if (p) openJobFromDesign(structuredClone(p.design), p.name, p); }
   if (act === 'label') setTimeout(() => toast('Tap “Shipping label” to pick your file'), 300);
 
+  started = true;
   if ('serviceWorker' in navigator) {
-    // When an update lands, reload once so the new version is used straight away.
+    // When an update lands, use it as soon as nothing is open (reloadIfIdle).
     const hadController = !!navigator.serviceWorker.controller;
-    let reloaded = false;
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      if (hadController && !reloaded && !printing) { reloaded = true; location.reload(); }
+      if (hadController) { updateReady = true; reloadIfIdle(); }
     });
     navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then((r) => r.update()).catch(() => {});
   }
@@ -1036,7 +1442,7 @@ async function start() {
 start();
 
 // exported for checks
-window.__asbb = { buildTspl, packBits, findCropAreas };
+window.__asbb = { buildTspl, packBits, findCropAreas, printer, settings: () => settings, job: () => job, projects, recent, drafts, openSource, composeLabel, toMono, update() { updateReady = true; reloadIfIdle(); } };
 
 // ---------- Bluetooth log (Settings) ----------
 function showBtLog() {

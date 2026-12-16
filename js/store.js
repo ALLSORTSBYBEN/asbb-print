@@ -44,6 +44,43 @@ export function uid() {
   return Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
 }
 
+// ---- unfinished designs and recent prints ----
+// Kept in a database of their own: the projects one stays exactly as older versions know it.
+let wdbp = null;
+function workDb() {
+  if (!wdbp) {
+    wdbp = new Promise((resolve, reject) => {
+      const req = indexedDB.open('asbb-print-work', 1);
+      req.onupgradeneeded = () => { for (const n of ['drafts', 'recent']) req.result.createObjectStore(n, { keyPath: 'id' }); };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+  }
+  return wdbp;
+}
+function workStore(name) {
+  const run = (mode, fn) => workDb().then((d) => new Promise((resolve, reject) => {
+    const t = d.transaction(name, mode);
+    const r = fn(t.objectStore(name));
+    t.oncomplete = () => resolve(r.result);
+    t.onerror = t.onabort = () => reject(t.error);
+  }));
+  return {
+    all: () => run('readonly', (s) => s.getAll()).then((l) => l.sort((a, b) => b.at - a.at)),
+    get: (id) => run('readonly', (s) => s.get(id)),
+    put: (v) => run('readwrite', (s) => s.put(v)),
+    remove: (id) => run('readwrite', (s) => s.delete(id)),
+    clear: () => run('readwrite', (s) => s.clear()),
+  };
+}
+export const drafts = workStore('drafts');
+export const recent = workStore('recent');
+
+// Ask Chrome not to clear saved labels when the phone runs short of space. true, false, or null if it can't say.
+export async function keepStorage() {
+  try { return (await navigator.storage.persisted()) || (await navigator.storage.persist()); } catch { return null; }
+}
+
 // ---- settings ----
 const SETTINGS_KEY = 'asbb-print-settings';
 export const DEFAULT_SETTINGS = {
@@ -57,6 +94,9 @@ export const DEFAULT_SETTINGS = {
   flip: false,
   invert: false,
   format: 'plain', // lzo = Phomemo/Labelife style (compressed), plain = standard TSPL
+  exactSmall: true, // small labels: send 25.4 mm as 25.40, not 25
+  statusWorks: false, // this printer answers when asked how it is
+  presets: {}, // remembered settings per place: { ebay: { crop, sizeId, slipId... } }
   transport: '',
   customSizes: [],
   lastBackup: 0,
@@ -109,10 +149,12 @@ export async function exportBackup() {
   return new Blob([JSON.stringify(data)], { type: 'application/json' });
 }
 
-export async function importBackup(file) {
+export async function readBackup(file) {
   const data = JSON.parse(await file.text());
   if (data.app !== 'ASBB Print' || !Array.isArray(data.projects)) throw new Error('That file isn’t an ASBB Print backup.');
-  const list = await decode(data.projects);
+  return decode(data.projects);
+}
+export async function restoreProjects(list) {
   for (const p of list) await tx('readwrite', (s) => reqP(s.put(p)));
   return list.length;
 }

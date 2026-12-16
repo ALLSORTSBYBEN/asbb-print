@@ -118,6 +118,7 @@ def main():
         print('Packing slip code')
         connect()
         p.click('#actSlip'); p.wait_for_selector('#codeModal:not([hidden])'); shot('code')
+        check('the code box says it must already be a code on the website', 'must already be a code on your website' in p.inner_text('#codeModal'))
         p.click('#codeModal [data-close]'); p.wait_for_timeout(200)
         check('closing the question prints nothing and stays home', p.is_visible('#view-home') and not sent())
         p.click('#actSlip'); p.fill('#codeInput', 'thanks10'); p.click('#codeUse'); p.wait_for_selector('#view-job:not([hidden])'); p.wait_for_timeout(500); shot('slip')

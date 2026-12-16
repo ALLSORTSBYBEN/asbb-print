@@ -8,7 +8,7 @@ import { Printer, buildTspl, buildFeed, support, btLog } from './printer.js';
 import { Editor, renderDesign, newElement, packingSlipDesign, googleReviewDesign, parseCsv, FONTS, elId, resizeDesign, fitDesign, needsCode, setSlipCode, withoutPlaceholder, countedQrs } from './designer.js';
 import { planChunks, totalLabels, staleRecent, backupClash } from './queue.js';
 
-const VERSION = '1.3.1';
+const VERSION = '1.3.2';
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));

@@ -217,6 +217,10 @@
       <h3>Printer</h3>
       <p id="printerStatus" class="status">Not connected</p>
       <div class="stack">
+        <div id="lastBox" class="last-box" hidden>
+          <button class="btn primary" id="connLast"><span id="lastName">Reconnect printer</span><small id="lastWhen"></small></button>
+          <button class="link-btn" id="connForget">Forget this printer</button>
+        </div>
         <button class="btn primary" id="connBle">Connect Bluetooth printer</button>
         <div class="row-btns">
           <button class="btn ghost small" id="connSerial">Bluetooth Classic</button>

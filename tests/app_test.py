@@ -61,7 +61,7 @@ PRINTER = r"""
   const dev = { id: 'x', name: 'PM2410BT-TEST', addEventListener() {}, gatt: { connected: false,
     async connect() { if (P.deadFor > 0) { P.deadFor--; throw gone(); } this.connected = true; P.links++; listeners.clear(); delete back.listening; return { getPrimaryServices: async () => [svc] }; },
     disconnect() { this.connected = false; } } };
-  Object.defineProperty(navigator, 'bluetooth', { value: { requestDevice: async () => dev, getDevices: async () => [dev] }, configurable: true });
+  Object.defineProperty(navigator, 'bluetooth', { value: { requestDevice: async (o) => { P.picks = (P.picks || 0) + 1; P.lastPick = o; if (P.cancel) { const e = new Error('User cancelled the requestDevice() chooser.'); e.name = 'NotFoundError'; throw e; } return dev; }, getDevices: async () => (P.noList ? [] : [dev]) }, configurable: true });
 })();
 """
 
@@ -267,6 +267,41 @@ def main():
         check('bars are no longer too wide', abs(res['now'] - res['mid']) <= 3 and res['now'] <= res['old'], res)
         check('grey writing still prints', res['grey'])
         ctx.close()
+
+        print('One-tap reconnect')
+        c = context(); p = opened(c); E = p.evaluate
+        chip = lambda: p.inner_text('#printerChip .chip-text')
+        def off():
+            if p.is_hidden('#settingsModal'): p.click('#settingsBtn')
+            p.click('#connOff'); p.wait_for_timeout(200)
+        check('nothing saved yet: plain Connect, no Reconnect button', chip() == 'Connect printer' and p.is_hidden('#lastBox'), chip())
+        p.click('#settingsBtn'); p.click('#connBle'); p.wait_for_function("document.querySelector('#printerStatus').classList.contains('ok')"); p.click('#settingsModal [data-close]')
+        saved = E("JSON.parse(localStorage.getItem('asbb-print-printer'))")
+        check('the printer is saved with its name, type and time', saved.get('name') == 'PM2410BT-TEST' and saved.get('kind') == 'ble' and saved.get('at', 0) > 0, saved)
+        off()
+        check('after Disconnect the Reconnect button shows the name and when', p.is_visible('#connLast') and p.inner_text('#lastName') == 'Reconnect PM2410BT-TEST' and 'Bluetooth LE · last used just now' in p.inner_text('#lastWhen'), p.inner_text('#lastBox'))
+        if SHOTS: p.screenshot(path=str(SHOTS / 'reconnect-settings.png'))
+        p.click('#settingsModal [data-close]')
+        check('the top chip says Reconnect', chip() == 'Reconnect PM2410BT-TEST', chip())
+        if SHOTS: p.screenshot(path=str(SHOTS / 'reconnect-chip.png'))
+        picks = E('window.__fake.picks')
+        p.click('#printerChip'); p.wait_for_function("document.querySelector('#printerChip').classList.contains('on')")
+        check('one tap on the chip connects with no list when Chrome allows it', E('window.__fake.picks') == picks and p.is_hidden('#settingsModal'))
+        off(); E('window.__fake.noList = true'); p.click('#connLast'); p.wait_for_function("document.querySelector('#printerStatus').classList.contains('ok')")
+        pick = E('window.__fake.lastPick')
+        check('if Chrome forgot it, the list shows only that printer', E('window.__fake.picks') == picks + 1 and pick.get('filters') == [{'name': 'PM2410BT-TEST'}], pick)
+        off(); E('window.__fake.noList = false; window.__fake.deadFor = 99'); p.click('#connLast'); p.wait_for_timeout(600)
+        check('printer switched off: says so, not connected, no list', 'Switch it on' in p.inner_text('#toast') and not E("document.querySelector('#printerStatus').classList.contains('ok')") and E('window.__fake.picks') == picks + 1, p.inner_text('#toast'))
+        E('window.__fake.deadFor = 0; window.__fake.noList = true; window.__fake.cancel = true'); p.click('#connLast'); p.wait_for_timeout(400)
+        check('closing the list without picking says so', 'No printer chosen' in p.inner_text('#toast'), p.inner_text('#toast'))
+        E('window.__fake.cancel = false'); p.click('#settingsModal [data-close]'); E('window.__fake.bytes.length = 0')
+        p.click('#actTest'); p.wait_for_function("/^Sent to printer/.test(document.querySelector('#toast').textContent)", timeout=20000)
+        check('pressing Print with nothing connected reconnects and prints', len(jobs(E('Array.from(window.__fake.bytes)'))) == 1)
+        off(); p.click('#connForget'); p.wait_for_timeout(200)
+        check('Forget this printer: button gone, chip back to Connect, nothing saved', p.is_hidden('#lastBox') and chip() == 'Connect printer' and E("localStorage.getItem('asbb-print-printer')") is None, chip())
+        p.click('#settingsModal [data-close]'); p.click('#printerChip'); p.wait_for_timeout(200)
+        check('with nothing saved the chip opens Settings as before', p.is_visible('#settingsModal'))
+        c.close()
 
         print('Counted QR codes')
         c = context(); p = opened(c)

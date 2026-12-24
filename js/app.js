@@ -4,11 +4,11 @@ import {
   SIZES, sizeById, labelDots, mmToDots, openSource, findCropAreas, composeLabel, toMono, monoToCanvas,
   thumbFromMono, makeCanvas, packBits,
 } from './image.js';
-import { Printer, buildTspl, buildFeed, support, btLog } from './printer.js';
+import { Printer, buildTspl, buildFeed, support, btLog, lastPrinter } from './printer.js';
 import { Editor, renderDesign, newElement, packingSlipDesign, googleReviewDesign, parseCsv, FONTS, elId, resizeDesign, fitDesign, needsCode, setSlipCode, withoutPlaceholder, countedQrs } from './designer.js';
 import { planChunks, totalLabels, staleRecent, backupClash } from './queue.js';
 
-const VERSION = '1.3.2';
+const VERSION = '1.4.0';
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -72,10 +72,27 @@ for (const b of $$('[data-back]')) b.addEventListener('click', back);
 $('#homeBtn').addEventListener('click', () => { saveDraft(); while (viewStack.length > 1) { viewStack.pop(); } history.replaceState({ view: 'home' }, ''); show('home'); });
 
 // ---------- printer status ----------
+const KIND = { serial: 'Bluetooth Classic', ble: 'Bluetooth LE', usb: 'USB' };
+function ago(at) {
+  if (!at) return '';
+  const m = Math.round((Date.now() - at) / 60000);
+  if (m < 2) return 'just now';
+  if (m < 60) return `${m} minutes ago`;
+  const h = Math.round(m / 60);
+  if (h < 24) return h === 1 ? '1 hour ago' : `${h} hours ago`;
+  const d = Math.round(h / 24);
+  return d === 1 ? 'yesterday' : `${d} days ago`;
+}
 function updatePrinterUi() {
   const chip = $('#printerChip');
+  const last = lastPrinter();
   chip.classList.toggle('on', printer.connected);
-  chip.querySelector('.chip-text').textContent = printer.connected ? printer.name : 'Connect printer';
+  chip.querySelector('.chip-text').textContent = printer.connected ? printer.name : last ? `Reconnect ${last.name}` : 'Connect printer';
+  $('#lastBox').hidden = printer.connected || !last;
+  if (last) {
+    $('#lastName').textContent = `Reconnect ${last.name}`;
+    $('#lastWhen').textContent = [KIND[last.kind], last.at ? `last used ${ago(last.at)}` : ''].filter(Boolean).join(' · ');
+  }
   const st = $('#printerStatus');
   st.textContent = printer.connected ? `Connected: ${printer.name} (${{ serial: 'Bluetooth Classic', ble: 'Bluetooth LE', usb: 'USB' }[printer.kind]})` : 'Not connected';
   st.classList.toggle('ok', printer.connected);
@@ -123,14 +140,43 @@ $('#connSerial').addEventListener('click', () => connect('serial'));
 $('#connBle').addEventListener('click', () => connect('ble'));
 $('#connUsb').addEventListener('click', () => connect('usb'));
 $('#connOff').addEventListener('click', () => printer.disconnect());
-$('#printerChip').addEventListener('click', () => openSettings());
+// One tap: the printer used last, with no list if Chrome allows it, else a list with only that printer in it.
+let reconnecting = false;
+async function quickConnect({ quiet = false } = {}) {
+  if (printer.connected) return true;
+  if (!lastPrinter() || reconnecting) return false;
+  reconnecting = true;
+  const chip = $('#printerChip');
+  chip.classList.add('busy');
+  try {
+    await printer.reconnect();
+    if (!quiet) toast('Printer connected');
+    return true;
+  } catch (e) {
+    console.warn('reconnect failed', e);
+    lastError = `reconnect: ${e && e.name ? e.name + ' – ' : ''}${e && e.message ? e.message : e}`;
+    if (e && e.name === 'NotFoundError') toast('No printer chosen. Is it switched on and close by?', true, 6000);
+    else if (e && (e.name === 'SecurityError' || e.name === 'NotAllowedError')) toast('Tap Reconnect to connect the printer.', true, 6000);
+    else toast(e.message || String(e), true, 7000);
+    return false;
+  } finally {
+    reconnecting = false;
+    chip.classList.remove('busy');
+    updatePrinterUi();
+  }
+}
+$('#connLast').addEventListener('click', () => quickConnect());
+$('#connForget').addEventListener('click', () => { printer.forget(); toast('Printer forgotten'); });
+$('#printerChip').addEventListener('click', async () => {
+  if (printer.connected || !lastPrinter()) return openSettings();
+  if (!(await quickConnect())) openSettings();
+});
 
 async function ensurePrinter() {
   if (printer.connected) return true;
-  const t = await printer.restore(settings.transport).catch(() => null);
-  if (t) return true;
+  if (lastPrinter() && (await quickConnect({ quiet: true }))) return true;
   openSettings();
-  toast('Connect your printer first', true);
+  if (!lastPrinter()) toast('Connect your printer first', true);
   return false;
 }
 
@@ -1399,7 +1445,8 @@ async function start() {
   renderRecent();
   keepStorage();
   updatePrinterUi();
-  printer.restore(settings.transport).catch(() => {});
+  printer.restore(settings.transport).then((t) => { if (!t) printer.watch().catch(() => {}); }).catch(() => {});
+  setInterval(() => { if (!printer.connected) updatePrinterUi(); }, 60000); // keeps "last used … ago" right
 
   // files shared to the app from other apps (Android share menu)
   if (new URLSearchParams(location.search).has('share')) {

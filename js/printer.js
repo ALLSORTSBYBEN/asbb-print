@@ -49,8 +49,11 @@ function remembered() {
   try { return JSON.parse(localStorage.getItem(REMEMBER) || 'null'); } catch { return null; }
 }
 function remember(t) {
-  try { localStorage.setItem(REMEMBER, JSON.stringify({ kind: t.kind, id: t.device?.id || '', name: t.name })); } catch { /* not kept */ }
+  try { localStorage.setItem(REMEMBER, JSON.stringify({ kind: t.kind, id: t.device?.id || '', name: t.name, at: Date.now() })); } catch { /* not kept */ }
 }
+// The printer used last, for the one-tap Reconnect button: { kind, id, name, at } or null.
+export function lastPrinter() { const w = remembered(); return w && TRANSPORTS[w.kind] ? w : null; }
+export function forgetPrinter() { try { localStorage.removeItem(REMEMBER); } catch { /* nothing kept */ } }
 
 // ---------- transports ----------
 class SerialTransport {
@@ -68,6 +71,7 @@ class SerialTransport {
     await t.open();
     return t;
   }
+  static async again() { return SerialTransport.request(); }
   static async restore(want) {
     if (!support.serial || want?.kind !== 'serial') return null;
     const ports = await navigator.serial.getPorts();
@@ -145,6 +149,15 @@ class BleTransport {
   constructor(device) { this.device = device; this.kind = 'ble'; this.name = device.name || 'Bluetooth LE printer'; this.ch = null; }
   static async request() {
     const device = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: BLE_SERVICES });
+    const t = new BleTransport(device);
+    await t.open();
+    return t;
+  }
+  // Chrome's list, showing only the printer used before (by its name), so it's one tap to pick it.
+  static async again(want) {
+    const device = await navigator.bluetooth.requestDevice(want?.name
+      ? { filters: [{ name: want.name }], optionalServices: BLE_SERVICES }
+      : { acceptAllDevices: true, optionalServices: BLE_SERVICES });
     const t = new BleTransport(device);
     await t.open();
     return t;
@@ -306,6 +319,7 @@ class UsbTransport {
     await t.open();
     return t;
   }
+  static async again() { return UsbTransport.request(); }
   static async restore() {
     if (!support.usb) return null;
     const list = await navigator.usb.getDevices();
@@ -352,6 +366,7 @@ export class Printer {
     const T = TRANSPORTS[kind];
     if (!T) throw new Error('Unknown connection type');
     if (this.t) await this.t.close();
+    this.unwatch();
     this.t = await T.request();
     remember(this.t);
     this.emit();
@@ -368,12 +383,69 @@ export class Printer {
       if (!t) return null;
       await withTimeout(t.open(), 10000, 'The printer didn’t answer');
       this.t = t;
+      remember(t);
       this.emit();
       return t;
     } catch {
       return null;
     }
   }
+  // The one-tap Reconnect button. Must run straight from a tap (Chrome only shows its list after one).
+  // 1. Chrome still allows the printer: connect with no list; it must answer within 10 s, else it's off.
+  // 2. Chrome has forgotten it: show Chrome's list with only that printer in it (one more tap).
+  async reconnect() {
+    const want = remembered();
+    const T = want && TRANSPORTS[want.kind];
+    if (!T) throw new Error('No printer saved yet');
+    if (this.t) return this.t;
+    this.unwatch();
+    const t = await T.restore(want).catch(() => null);
+    if (t) {
+      try {
+        await withTimeout(t.open(), 10000, 'no answer');
+      } catch (e) {
+        try { await t.close(); } catch { /* ignore */ }
+        logBt(`reconnect: ${errText(e)}`);
+        const err = new Error('The printer didn’t answer. Switch it on, keep it close, then tap Reconnect again.');
+        err.name = 'PrinterOff';
+        throw err;
+      }
+      this.t = t;
+    } else {
+      logBt('reconnect: Chrome has forgotten the printer, asking with only it in the list');
+      this.t = await T.again(want);
+    }
+    remember(this.t);
+    this.emit();
+    return this.t;
+  }
+  // Bluetooth LE only, where Chrome can: connect by itself as soon as the saved printer is switched on.
+  async watch() {
+    const want = remembered();
+    if (this.t || this.watching || want?.kind !== 'ble' || !support.ble || !navigator.bluetooth.getDevices) return false;
+    const d = (await navigator.bluetooth.getDevices().catch(() => [])).find((x) => (want.id && x.id === want.id) || (want.name && x.name === want.name));
+    if (!d || !d.watchAdvertisements) return false;
+    const stop = new AbortController();
+    let busy = false;
+    const seen = async () => {
+      if (this.t || busy) return;
+      busy = true;
+      try { if (await this.restore()) { logBt('printer switched on; connected by itself'); this.unwatch(); } } finally { busy = false; }
+    };
+    d.addEventListener('advertisementreceived', seen);
+    try {
+      await d.watchAdvertisements({ signal: stop.signal });
+    } catch (e) {
+      d.removeEventListener('advertisementreceived', seen);
+      logBt(`can't watch for the printer: ${errText(e)}`);
+      return false;
+    }
+    this.watching = { stop: () => { stop.abort(); d.removeEventListener('advertisementreceived', seen); } };
+    logBt('watching for the printer to switch on');
+    return true;
+  }
+  unwatch() { if (this.watching) { this.watching.stop(); this.watching = null; } }
+  forget() { this.unwatch(); forgetPrinter(); this.emit(); }
   async disconnect() { if (this.t) await this.t.close(); this.t = null; this.emit(); }
   // Send a run one label at a time. If the link drops only the label being sent is tried again, so the ones already out
   // don't print twice. `build` turns a planned send (queue.js planChunks) into bytes. A failure carries `next`: the first

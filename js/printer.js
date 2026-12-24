@@ -41,7 +41,33 @@ export function logBt(msg) {
 const errText = (e) => (e && (e.name ? `${e.name}: ${e.message}` : e.message)) || String(e);
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const withTimeout = (p, ms, what) => Promise.race([p, new Promise((_, no) => setTimeout(() => no(new Error(what)), ms))]);
+const withTimeout = (p, ms, what) => {
+  let timer;
+  return Promise.race([p, new Promise((_, no) => { timer = setTimeout(() => no(new Error(what)), ms); })]).finally(() => clearTimeout(timer));
+};
+const shut = async (t) => { try { await t.close(); } catch { /* already closed */ } };
+// Two links to the same printer (the same Bluetooth device or port)? Closing one would close the other.
+const sameLink = (a, b) => !!a && !!b && (a === b || (!!a.device && a.device === b.device) || (!!a.port && a.port === b.port));
+// Open a link; if that fails, close what was half opened, so no ghost link blocks the next try.
+async function opened(t) {
+  try { await t.open(); return t; } catch (e) { await shut(t); throw e; }
+}
+// The same with a time limit. An open that is still going when the time runs out is closed now, and closed again
+// if it finishes late (unless `mine()` says the link has been taken into use since).
+export async function openWithin(t, ms, what, mine = () => false) {
+  const going = Promise.resolve().then(() => t.open());
+  try {
+    await withTimeout(going, ms, what);
+  } catch (e) {
+    going.then(() => { if (!mine()) { logBt('a late connection was closed'); return shut(t); } return null; }, () => {});
+    await shut(t);
+    throw e;
+  }
+  return t;
+}
+// Waits before a label is tried again, and how much of a label is held back as its last piece (see Printer.push).
+const RETRY_WAITS = [1500, 3000];
+const TAIL = 16;
 
 // The printer last chosen in the picker, so reopening the app goes back to that one printer and no other.
 const REMEMBER = 'asbb-print-printer';
@@ -58,7 +84,7 @@ export function forgetPrinter() { try { localStorage.removeItem(REMEMBER); } cat
 // ---------- transports ----------
 class SerialTransport {
   constructor(port, label) { this.port = port; this.kind = 'serial'; this.name = label || 'Bluetooth printer'; this.writer = null; }
-  static async request() {
+  static async request(quick = false) {
     const port = await navigator.serial.requestPort({
       filters: [{ bluetoothServiceClassId: SPP_UUID }, { bluetoothServiceClassId: SPP_INSECURE }],
       allowedBluetoothServiceClassIds: [SPP_UUID, SPP_INSECURE],
@@ -68,19 +94,26 @@ class SerialTransport {
       throw e;
     });
     const t = new SerialTransport(port, portName(port));
-    await t.open();
-    return t;
+    t.quick = quick;
+    return opened(t);
   }
-  static async again() { return SerialTransport.request(); }
+  static async again() { return SerialTransport.request(true); }
   static async restore(want) {
     if (!support.serial || want?.kind !== 'serial') return null;
     const ports = await navigator.serial.getPorts();
     if (!ports.length) return null;
     const port = ports.find((p) => (p.getInfo().bluetoothServiceClassId || '').toLowerCase() === SPP_UUID) || ports[0];
-    return new SerialTransport(port, portName(port));
+    const t = new SerialTransport(port, portName(port));
+    t.quick = true;
+    return t;
   }
   async open() {
     if (this.port.writable) return;
+    if (!this.watching) {
+      this.watching = true;
+      // Chrome says when the port's device has gone (switched off, asleep, out of range).
+      this.port.addEventListener?.('disconnect', () => { logBt('printer dropped the Bluetooth Classic link'); this.onDrop?.(); });
+    }
     try {
       logBt('opening Bluetooth Classic');
       await this.port.open({ baudRate: 115200, bufferSize: 65536 });
@@ -88,6 +121,9 @@ class SerialTransport {
       this.listen();
     } catch (e) {
       logBt(`Bluetooth Classic wouldn't open: ${errText(e)}`);
+      // Reconnecting to the printer used before: it is most likely off or out of range, so say that. The advice to
+      // switch to Bluetooth LE is only for a first connection that won't open.
+      if (this.quick) throw new Error('The printer didn’t answer over Bluetooth Classic. Switch it on, keep it close, then try again.');
       throw new Error('it wouldn’t connect over Bluetooth Classic. Tap the printer at the top, Disconnect, then Connect Bluetooth printer (Bluetooth LE) and pick it');
     }
   }
@@ -105,8 +141,11 @@ class SerialTransport {
       }
     } catch (e) {
       logBt(`stopped listening: ${errText(e)}`);
+      if (e && e.name === 'NetworkError' && !this.closing) this.onDrop?.(); // the device has gone
     } finally {
       this.listening = false;
+      try { this.reader?.releaseLock(); } catch { /* ignore */ } // a reader left locked stops the port closing
+      this.reader = null;
     }
   }
   async write(data, sent) {
@@ -117,7 +156,9 @@ class SerialTransport {
       const chunk = 8192;
       for (let i = 0; i < data.length; i += chunk) {
         await writer.ready;
+        this.flying = true; // a piece is on its way: if this fails, it may or may not have arrived
         await writer.write(data.subarray(i, i + chunk));
+        this.flying = false;
         sent?.(Math.min(data.length, i + chunk));
       }
       await writer.ready;
@@ -130,8 +171,14 @@ class SerialTransport {
     }
   }
   async close() {
-    try { await this.reader?.cancel(); } catch { /* ignore */ }
-    try { await this.port.close(); } catch { /* already closed */ }
+    this.closing = true;
+    try {
+      try { await this.reader?.cancel(); } catch { /* ignore */ }
+      try { this.reader?.releaseLock(); } catch { /* ignore */ } // a locked reader stops the port closing
+      try { await this.port.close(); } catch { /* already closed */ }
+    } finally {
+      this.closing = false;
+    }
     logBt('Bluetooth Classic closed');
   }
 }
@@ -149,18 +196,14 @@ class BleTransport {
   constructor(device) { this.device = device; this.kind = 'ble'; this.name = device.name || 'Bluetooth LE printer'; this.ch = null; }
   static async request() {
     const device = await navigator.bluetooth.requestDevice({ acceptAllDevices: true, optionalServices: BLE_SERVICES });
-    const t = new BleTransport(device);
-    await t.open();
-    return t;
+    return opened(new BleTransport(device));
   }
   // Chrome's list, showing only the printer used before (by its name), so it's one tap to pick it.
   static async again(want) {
     const device = await navigator.bluetooth.requestDevice(want?.name
       ? { filters: [{ name: want.name }], optionalServices: BLE_SERVICES }
       : { acceptAllDevices: true, optionalServices: BLE_SERVICES });
-    const t = new BleTransport(device);
-    await t.open();
-    return t;
+    return opened(new BleTransport(device));
   }
   static async restore(want) {
     if (!support.ble || !navigator.bluetooth.getDevices) return null;
@@ -173,7 +216,7 @@ class BleTransport {
     if (this.ch && this.device.gatt.connected) return;
     if (!this.watching) {
       this.watching = true;
-      this.device.addEventListener('gattserverdisconnected', () => logBt('printer dropped the Bluetooth link'));
+      this.device.addEventListener('gattserverdisconnected', () => { logBt('printer dropped the Bluetooth link'); this.onDrop?.(); });
     }
     logBt(`connecting to ${this.name}`);
     const server = await this.device.gatt.connect();
@@ -234,7 +277,8 @@ class BleTransport {
     await sleep(300); // give the printer a moment after connecting before sending
     logBt(`using ${this.channel} (${this.ch.properties.write ? 'with' : 'without'} response)`);
   }
-  async write(data, onSent) {
+  // once: a piece that fails is not tried again here (used for the end of a label, see Printer.push).
+  async write(data, onSent, { once = false } = {}) {
     await this.open();
     if (this.creditMode) return this.writeCredits(data, onSent);
     logBt(`sending ${data.length} bytes on ${this.channel}`);
@@ -248,8 +292,10 @@ class BleTransport {
     for (let i = 0; i < data.length; ) {
       const part = data.subarray(i, i + sizes[size]);
       try {
+        this.flying = true; // a piece is on its way: if this fails, it may or may not have arrived
         if (withResp) await this.ch.writeValueWithResponse(part);
         else await this.ch.writeValueWithoutResponse(part);
+        this.flying = false;
         sent += part.length;
         const ahead = sent / RATE - (Date.now() - started);
         if (ahead > 0) await sleep(ahead);
@@ -258,6 +304,7 @@ class BleTransport {
         fails = 0;
       } catch (e) {
         logBt(`  piece at ${i} (${part.length} bytes) failed: ${errText(e)}; link ${this.device.gatt.connected ? 'still up' : 'dropped'}`);
+        if (once) throw e;
         if (++fails > 14) throw e;
         if (size < sizes.length - 1) size++;
         else if (withResp && this.ch.properties.writeWithoutResponse) { withResp = false; size = 0; }
@@ -288,8 +335,10 @@ class BleTransport {
         }
         const part = data.subarray(i, i + piece);
         this.credits--;
+        this.flying = true;
         if (fast) await this.ch.writeValueWithoutResponse(part);
         else await this.ch.writeValueWithResponse(part);
+        this.flying = false;
         i += part.length;
         onSent?.(i);
       }
@@ -315,9 +364,7 @@ class UsbTransport {
   constructor(device) { this.device = device; this.kind = 'usb'; this.name = device.productName || 'USB printer'; this.ep = null; this.iface = null; }
   static async request() {
     const device = await navigator.usb.requestDevice({ filters: [{ classCode: 7 }] });
-    const t = new UsbTransport(device);
-    await t.open();
-    return t;
+    return opened(new UsbTransport(device));
   }
   static async again() { return UsbTransport.request(); }
   static async restore() {
@@ -346,7 +393,9 @@ class UsbTransport {
     await this.open();
     const chunk = 16384;
     for (let i = 0; i < data.length; i += chunk) {
+      this.flying = true;
       await this.device.transferOut(this.ep, data.subarray(i, i + chunk));
+      this.flying = false;
       sent?.(Math.min(data.length, i + chunk));
     }
   }
@@ -356,7 +405,7 @@ class UsbTransport {
 const TRANSPORTS = { serial: SerialTransport, ble: BleTransport, usb: UsbTransport };
 
 export class Printer {
-  constructor() { this.t = null; this.listeners = new Set(); }
+  constructor() { this.t = null; this.listeners = new Set(); this.asleep = false; this.retryWaits = RETRY_WAITS; }
   get connected() { return !!this.t; }
   get name() { return this.t ? this.t.name : ''; }
   get kind() { return this.t ? this.t.kind : ''; }
@@ -365,12 +414,53 @@ export class Printer {
   async connect(kind) {
     const T = TRANSPORTS[kind];
     if (!T) throw new Error('Unknown connection type');
-    if (this.t) await this.t.close();
+    if (this.t) { await this.release(); this.emit(); }
     this.unwatch();
-    this.t = await T.request();
+    this.adopt(await T.request());
     remember(this.t);
     this.emit();
     return this.t;
+  }
+  // Take a link into use, and hear about it if the printer drops it.
+  adopt(t) {
+    this.t = t;
+    this.asleep = false;
+    t.onDrop = () => this.dropped(t);
+  }
+  // Let go of the link on purpose (not a drop).
+  async release() {
+    const t = this.t;
+    this.t = null;
+    if (t) { t.onDrop = null; await shut(t); }
+  }
+  // The printer dropped the link by itself (asleep, switched off, out of range): stop showing it as connected,
+  // close what is left of the link, and where Chrome can, watch for it to come back. While a label is being sent
+  // send() deals with a drop itself.
+  dropped(t) {
+    if (this.t !== t || this.sending) return;
+    this.lost(t);
+    this.watch().catch(() => {});
+  }
+  lost(t) {
+    logBt('printer asleep or out of range');
+    t.onDrop = null;
+    if (this.t === t) this.t = null;
+    this.asleep = true;
+    this.emit();
+    shut(t);
+  }
+  // The page is on screen again: if the printer had dropped, try it quietly (no list), else watch for it.
+  async wake() {
+    if (this.t || !this.asleep || this.sending || this.waking || !remembered()) return null;
+    this.waking = true;
+    try {
+      const t = await this.restore();
+      if (t) logBt('printer is back; connected by itself');
+      else await this.watch().catch(() => false);
+      return t;
+    } finally {
+      this.waking = false;
+    }
   }
   // Re-use the printer chosen before, without the picker. It only counts as connected once it has actually
   // answered: a printer that is off or out of range shows as not connected, rather than "connected" with prints
@@ -381,8 +471,9 @@ export class Printer {
     try {
       const t = await TRANSPORTS[want.kind].restore(want);
       if (!t) return null;
-      await withTimeout(t.open(), 10000, 'The printer didn’t answer');
-      this.t = t;
+      await openWithin(t, 10000, 'The printer didn’t answer', () => sameLink(this.t, t));
+      if (this.t) { if (!sameLink(this.t, t)) await shut(t); return this.t; } // something else connected meanwhile
+      this.adopt(t);
       remember(t);
       this.emit();
       return t;
@@ -402,18 +493,17 @@ export class Printer {
     const t = await T.restore(want).catch(() => null);
     if (t) {
       try {
-        await withTimeout(t.open(), 10000, 'no answer');
+        await openWithin(t, 10000, 'no answer', () => sameLink(this.t, t));
       } catch (e) {
-        try { await t.close(); } catch { /* ignore */ }
         logBt(`reconnect: ${errText(e)}`);
         const err = new Error('The printer didn’t answer. Switch it on, keep it close, then tap Reconnect again.');
         err.name = 'PrinterOff';
         throw err;
       }
-      this.t = t;
+      this.adopt(t);
     } else {
       logBt('reconnect: Chrome has forgotten the printer, asking with only it in the list');
-      this.t = await T.again(want);
+      this.adopt(await T.again(want));
     }
     remember(this.t);
     this.emit();
@@ -445,8 +535,8 @@ export class Printer {
     return true;
   }
   unwatch() { if (this.watching) { this.watching.stop(); this.watching = null; } }
-  forget() { this.unwatch(); forgetPrinter(); this.emit(); }
-  async disconnect() { if (this.t) await this.t.close(); this.t = null; this.emit(); }
+  forget() { this.unwatch(); forgetPrinter(); this.asleep = false; this.emit(); }
+  async disconnect() { await this.release(); this.asleep = false; this.emit(); }
   // Send a run one label at a time. If the link drops only the label being sent is tried again, so the ones already out
   // don't print twice. `build` turns a planned send (queue.js planChunks) into bytes. A failure carries `next`: the first
   // label that hasn't gone.
@@ -500,34 +590,65 @@ export class Printer {
     logBt(`finishing off the label that was cut short (${this.owed} bytes)`);
     try { await this.t.write(pad, (n) => { at = n; }); } finally { this.owed = Math.max(0, this.owed - at); }
   }
+  // One go at a label. The label is handed over in two steps: everything but its last few bytes, then those. A label
+  // only prints once its PRINT line has arrived whole, and that line ends in the last step. So:
+  //  - a failure in the first step can't have printed anything. What the printer is still owed is noted, so settle()
+  //    fills it in before anything else is sent, and the label can safely be sent again.
+  //  - a failure while the last step was on its way is the one case nobody can tell: the label may be printing. It is
+  //    marked `atEnd` and send() never sends that label again by itself.
   async push(bytes, sent) {
+    const t = this.t;
     await this.settle();
+    const cut = Math.max(0, bytes.length - TAIL);
     let at = 0;
+    const step = (from, to, opts) => { t.flying = false; return t.write(bytes.subarray(from, to), (n) => { at = from + n; sent?.(at); }, opts); };
     try {
-      await this.t.write(bytes, (n) => { at = n; sent?.(n); });
+      if (cut) await step(0, cut);
     } catch (e) {
-      if (at) this.owed = bytes.length - at + 512; // a little over, for a piece that was lost on the way
+      // Owed whenever any of it went or was on its way (a piece that failed may still have arrived); a little over,
+      // for a piece that was lost on the way.
+      if (at || t.flying) this.owed = bytes.length - at + 512;
+      throw e;
+    }
+    try {
+      await step(cut, bytes.length, { once: true });
+    } catch (e) {
+      if (at > cut || t.flying) { this.owed = bytes.length - at + 512; e.atEnd = true; } // the end may have arrived
+      else if (at) this.owed = bytes.length - at + 512; // the end never left: nothing printed
       throw e;
     }
   }
+  // Send one label. If the printer doesn't take it (it may have slept), the link is closed and the label is tried
+  // again after 1.5 s, then after 3 s more: the printer gets time to wake up, and each try starts with settle().
+  // It is never sent again if its end may already have reached the printer (see push), so a label can't print twice.
+  // If it still fails the printer shows as asleep, so the next press of Print reconnects rather than trying a dead link.
   async send(bytes, sent) {
     if (!this.t) throw new Error('No printer connected');
+    const t = this.t;
+    this.sending = true;
     try {
-      await this.push(bytes, sent);
-    } catch (e) {
-      logBt(`print failed: ${errText(e)}; trying once more`);
-      // One reconnect attempt (printer may have slept). If that fails too, it shows as not connected, so the next
-      // press of Print asks for it to be connected again rather than trying a dead link.
-      try { await this.t.close(); } catch { /* ignore */ }
-      await sleep(400);
-      try {
-        await this.push(bytes, sent);
-      } catch (e2) {
-        logBt(`second try failed: ${errText(e2)}`);
-        this.t = null;
-        this.emit();
-        throw new Error('the printer stopped answering');
+      for (let n = 0; ; n++) {
+        try {
+          await this.push(bytes, sent);
+          return;
+        } catch (e) {
+          const wait = this.retryWaits[n];
+          if (e.atEnd || wait === undefined) {
+            logBt(e.atEnd ? `the link failed as the label finished: ${errText(e)}; not sending it again` : `try ${n + 1} failed: ${errText(e)}`);
+            this.lost(t);
+            const err = new Error(e.atEnd
+              ? 'the printer stopped answering just as this label finished sending. Check whether it printed before you print it again'
+              : 'the printer stopped answering');
+            err.maybePrinted = !!e.atEnd;
+            throw err;
+          }
+          logBt(`print failed: ${errText(e)}; trying again in ${wait / 1000}s`);
+          await shut(t);
+          await sleep(wait);
+        }
       }
+    } finally {
+      this.sending = false;
     }
   }
 }

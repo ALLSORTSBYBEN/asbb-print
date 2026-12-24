@@ -8,7 +8,7 @@ import { Printer, buildTspl, buildFeed, support, btLog, lastPrinter } from './pr
 import { Editor, renderDesign, newElement, packingSlipDesign, googleReviewDesign, parseCsv, FONTS, elId, resizeDesign, fitDesign, needsCode, setSlipCode, withoutPlaceholder, countedQrs } from './designer.js';
 import { planChunks, totalLabels, staleRecent, backupClash } from './queue.js';
 
-const VERSION = '1.4.0';
+const VERSION = '1.4.1';
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -83,18 +83,21 @@ function ago(at) {
   const d = Math.round(h / 24);
   return d === 1 ? 'yesterday' : `${d} days ago`;
 }
+const ASLEEP = 'Printer asleep or out of range';
 function updatePrinterUi() {
   const chip = $('#printerChip');
   const last = lastPrinter();
   chip.classList.toggle('on', printer.connected);
-  chip.querySelector('.chip-text').textContent = printer.connected ? printer.name : last ? `Reconnect ${last.name}` : 'Connect printer';
+  // A printer that dropped the link by itself (asleep, off, out of range) says so; a tap still reconnects it.
+  const asleep = !printer.connected && printer.asleep && !!last;
+  chip.querySelector('.chip-text').textContent = printer.connected ? printer.name : asleep ? ASLEEP : last ? `Reconnect ${last.name}` : 'Connect printer';
   $('#lastBox').hidden = printer.connected || !last;
   if (last) {
     $('#lastName').textContent = `Reconnect ${last.name}`;
     $('#lastWhen').textContent = [KIND[last.kind], last.at ? `last used ${ago(last.at)}` : ''].filter(Boolean).join(' · ');
   }
   const st = $('#printerStatus');
-  st.textContent = printer.connected ? `Connected: ${printer.name} (${{ serial: 'Bluetooth Classic', ble: 'Bluetooth LE', usb: 'USB' }[printer.kind]})` : 'Not connected';
+  st.textContent = printer.connected ? `Connected: ${printer.name} (${{ serial: 'Bluetooth Classic', ble: 'Bluetooth LE', usb: 'USB' }[printer.kind]})` : asleep ? ASLEEP : 'Not connected';
   st.classList.toggle('ok', printer.connected);
 }
 printer.on(updatePrinterUi);
@@ -111,7 +114,7 @@ async function connect(kind) {
     await printer.connect(kind);
     settings.transport = kind;
     persist();
-    if (printer.t && printer.t.channels) { lastError = ''; $('#diag').textContent = ''; showDiag(); $('#diag').textContent += ` \u00b7 LE channel ${printer.t.channel} of ${printer.t.channels.join(', ')}`; }
+    if (printer.t && printer.t.channels) { lastError = ''; showDiag(` \u00b7 LE channel ${printer.t.channel} of ${printer.t.channels.join(', ')}`); }
     toast('Printer connected');
   } catch (e) {
     console.warn('connect failed', kind, e);
@@ -131,10 +134,38 @@ async function connect(kind) {
   }
 }
 let lastError = '';
-function showDiag() {
+let diagExtra = '';
+let autoFacts = '';
+function showDiag(extra = '') {
+  diagExtra = extra;
+  drawDiag();
+  autoConnectFacts().then((t) => { if (t !== autoFacts) { autoFacts = t; drawDiag(); } });
+}
+function drawDiag() {
   const m = navigator.userAgent.match(/Chrome\/(\d+)/);
   const yes = (b) => (b ? 'yes' : 'no');
-  $('#diag').textContent = `Chrome ${m ? m[1] : '?'} · Bluetooth: ${yes(support.serial)} · Bluetooth LE: ${yes(support.ble)} · USB: ${yes(support.usb)}${lastError ? ` · Last error: ${lastError}` : ''}`;
+  $('#diag').textContent = `Chrome ${m ? m[1] : '?'} · Bluetooth: ${yes(support.serial)} · Bluetooth LE: ${yes(support.ble)} · USB: ${yes(support.usb)}${lastError ? ` · Last error: ${lastError}` : ''}${diagExtra}${autoFacts}`;
+}
+// Whether this phone's Chrome can ever reconnect by itself. Only asks Chrome what it already remembers: nothing is
+// connected, and no list is shown.
+async function autoConnectFacts() {
+  const out = [];
+  let devices = null;
+  try {
+    const bt = navigator.bluetooth;
+    if (bt && typeof bt.getDevices === 'function') { devices = await bt.getDevices(); out.push(`LE getDevices: yes, ${devices.length} remembered`); }
+    else out.push('LE getDevices: no');
+  } catch { out.push('LE getDevices: failed'); }
+  try {
+    const proto = typeof BluetoothDevice !== 'undefined' && BluetoothDevice.prototype;
+    out.push(`watchAdvertisements: ${(proto && 'watchAdvertisements' in proto) || (devices || []).some((d) => typeof d.watchAdvertisements === 'function') ? 'yes' : 'no'}`);
+  } catch { out.push('watchAdvertisements: failed'); }
+  try {
+    const sp = navigator.serial;
+    if (sp && typeof sp.getPorts === 'function') out.push(`Classic ports remembered: ${(await sp.getPorts()).length}`);
+    else out.push('Classic getPorts: no');
+  } catch { out.push('Classic getPorts: failed'); }
+  return ` · ${out.join(' · ')}`;
 }
 $('#connSerial').addEventListener('click', () => connect('serial'));
 $('#connBle').addEventListener('click', () => connect('ble'));
@@ -1137,7 +1168,12 @@ $('#draftBox').addEventListener('click', async (e) => {
     renderDrafts();
   }
 });
-document.addEventListener('visibilitychange', () => { if (document.hidden) saveDraft(); else reloadIfIdle(); });
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) return saveDraft();
+  reloadIfIdle();
+  // Back on screen: a printer that dropped while the app was away is tried quietly, else watched for.
+  if (!printing) printer.wake().catch(() => {});
+});
 window.addEventListener('pagehide', saveDraft);
 
 $('#dName').addEventListener('input', (e) => { if (editing) { editing.name = e.target.value; draftSoon(); } });

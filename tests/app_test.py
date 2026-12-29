@@ -159,7 +159,7 @@ def main():
         raw = bytes(E('Array.from(window.__fake.bytes)'))
         check('a short drop: every label prints once, only the broken one is sent again', raw.count(b'PRINT 1,1') == 10 and raw.count(b'BITMAP') == 11, (raw.count(b'PRINT 1,1'), raw.count(b'BITMAP')))
         check('a printer still waiting for the broken picture prints all 10 correctly', short == s, len(short))
-        clear(); E(f'window.__fake.dropAt = {int(one * 4.5)}; window.__fake.deadFor = 1')
+        clear(); E(f'window.__fake.dropAt = {int(one * 4.5)}; window.__fake.deadFor = 2')
         p.click('#jobPrint'); p.wait_for_selector('#psPaused:not([hidden])', timeout=30000); shot('dropped')
         check('a long drop says where it got to', '4 of 10 labels' in p.inner_text('#psText') and p.input_value('#psFrom') == '5', p.inner_text('#psText'))
         n4 = bytes(E('Array.from(window.__fake.bytes)')).count(b'PRINT')
@@ -332,6 +332,33 @@ def main():
           f.append('file', new File([await new Promise(r => c.toBlob(r))], n + '.png', { type: 'image/png' })); } await fetch('share', { method: 'POST', body: f, redirect: 'manual' }); }""")
         p.goto(url + '?share=1'); p.wait_for_selector('#filesList span'); check('two shared pictures both open', p.locator('#filesList span').count() == 2)
         c.set_offline(True); p.goto(url); p.wait_for_selector('.tile'); check('opens with no internet', E("document.querySelector('#appVersion').textContent") == VERSION); c.close()
+
+        # The day's count (1.4.2): the app is opened here as its real address, answered from this folder; the shop is pretend.
+        print('Counting openings')
+        LIVE = 'https://allsortsbyben.github.io/asbb-print/'
+        kinds = {'.html': 'text/html', '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.svg': 'image/svg+xml', '.png': 'image/png', '.webmanifest': 'application/manifest+json'}
+        def app_file(r):
+            f = ROOT / (r.request.url.split('?')[0].removeprefix(LIVE) or 'index.html')
+            r.fulfill(body=f.read_bytes(), content_type=kinds.get(f.suffix, 'text/plain')) if f.is_file() else r.fulfill(status=404, body='')
+        def visit(shop='ok', extra='', reload=False):
+            told = []
+            c = context(); c.add_init_script("Object.defineProperty(navigator, 'webdriver', { get: () => false });" + extra)
+            c.route(LIVE + '**', app_file)
+            def hit(r):
+                q = r.request; told.append((q.method, q.url, q.post_data, q.headers))
+                r.abort() if shop == 'down' else r.fulfill(status=204, body='')
+            c.route('https://allsortsbyben.co.uk/**', hit)
+            q = c.new_page(); q.on('pageerror', lambda e: errors.append(str(e)))
+            q.goto(LIVE); q.wait_for_selector('.tile'); q.wait_for_timeout(3600)
+            if reload: q.reload(); q.wait_for_selector('.tile'); q.wait_for_timeout(3600)
+            shown = q.evaluate("document.querySelector('#toast').classList.contains('show')"); cookies = c.cookies(); c.close()
+            return told, shown, cookies
+        told, shown, cookies = visit(reload=True)
+        check('one opening tells the shop once, and a reload does not count again', len(told) == 1 and told[0][:2] == ('POST', 'https://allsortsbyben.co.uk/api/print-visit'), told)
+        check('nothing goes with it: no body, no cookie, only the site it came from', told and not told[0][2] and 'cookie' not in told[0][3] and told[0][3].get('referer', 'https://allsortsbyben.github.io/') == 'https://allsortsbyben.github.io/' and not cookies, told)
+        told, shown, _ = visit(shop='down'); check('the shop not answering shows nothing', len(told) == 1 and not shown, [told, shown])
+        off = {'Do Not Track': "Object.defineProperty(navigator, 'doNotTrack', { get: () => '1' });", 'Global Privacy Control': "Object.defineProperty(navigator, 'globalPrivacyControl', { get: () => true });", 'no internet': "Object.defineProperty(navigator, 'onLine', { get: () => false });"}
+        for name, js in off.items(): check(f'{name}: the shop is not told', visit(extra=js)[0] == [])
 
         check('no page errors', not errors, errors[:5])
         br.close()

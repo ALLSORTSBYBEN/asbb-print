@@ -10,7 +10,8 @@ Free label printing for the **Phomemo PM-241-BT** (and other TSPL thermal label 
 - **Saved projects** with one-tap reprint, pinning, search, and backup/restore to a file.
 - **Packing slip** built in, and can print automatically after each label.
 - Installs to your home screen, works offline, and appears in Android's share menu.
-- Everything stays on your device. Nothing is uploaded.
+- Your labels, pictures and settings stay on your device. Nothing is uploaded.
+- The shop counts how many times the app is opened each day: one number a day, with no cookies and nothing about who opened it. Turn on "Do Not Track" in your browser and you aren't counted.
 
 ## Works with
 - Chrome on Android (148 or newer) and Chrome or Edge on a computer.

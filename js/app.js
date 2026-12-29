@@ -8,7 +8,7 @@ import { Printer, buildTspl, buildFeed, support, btLog, lastPrinter } from './pr
 import { Editor, renderDesign, newElement, packingSlipDesign, googleReviewDesign, parseCsv, FONTS, elId, resizeDesign, fitDesign, needsCode, setSlipCode, withoutPlaceholder, countedQrs } from './designer.js';
 import { planChunks, totalLabels, staleRecent, backupClash } from './queue.js';
 
-const VERSION = '1.4.1';
+const VERSION = '1.4.2';
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => [...document.querySelectorAll(s)];
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1523,6 +1523,19 @@ async function start() {
   }
 }
 start();
+
+// Tells the shop the app was opened, so it can count how many times a day. Nothing goes with it: no cookie, no name, no
+// labels, and the shop keeps only the day's number. Not sent offline, on a reload, or when the browser asks not to be
+// tracked. It waits for nothing and says nothing if it fails.
+function countOpening() {
+  try {
+    if (location.origin !== 'https://allsortsbyben.github.io' || !navigator.onLine || navigator.webdriver) return;
+    if (navigator.doNotTrack === '1' || window.doNotTrack === '1' || navigator.globalPrivacyControl) return;
+    if (performance.getEntriesByType('navigation')[0]?.type === 'reload') return;
+    fetch('https://allsortsbyben.co.uk/api/print-visit', { method: 'POST', mode: 'no-cors', credentials: 'omit', referrerPolicy: 'origin', cache: 'no-store', keepalive: true }).catch(() => {});
+  } catch { /* never in the way */ }
+}
+setTimeout(countOpening, 3000);
 
 // exported for checks
 window.__asbb = { buildTspl, packBits, findCropAreas, printer, settings: () => settings, job: () => job, projects, recent, drafts, openSource, composeLabel, toMono, update() { updateReady = true; reloadIfIdle(); } };
